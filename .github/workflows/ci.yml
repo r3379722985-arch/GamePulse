@@ -1,0 +1,61 @@
+name: Build & Test (Windows C11)
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Compile with MSVC (/W4 /WX)
+        shell: cmd
+        run: |
+          cl /nologo /W4 /WX /O2 /std:c11 /DUNICODE /D_UNICODE src\core.c src\nvml_diag.c src\win32_sys.c src\win32_ui.c src\win32_tray.c src\main.c /Fe:gamepulse.exe advapi32.lib powrprof.lib user32.lib gdi32.lib shell32.lib
+          cl /nologo /W4 /WX /O2 /std:c11 /DUNICODE /D_UNICODE src\core.c tests\test_core.c /Fe:test_core.exe
+
+      - name: Run Unit Tests & Read-Only Smoke Tests
+        shell: cmd
+        run: |
+          test_core.exe
+          gamepulse.exe --version
+          gamepulse.exe --selftest
+          gamepulse.exe --status
+          gamepulse.exe --gpu
+          gamepulse.exe --dry-run
+
+      - name: Compile Verification with MinGW-w64 GCC
+        shell: cmd
+        run: |
+          gcc -std=c11 -DUNICODE -D_UNICODE -D__USE_MINGW_ANSI_STDIO=1 -Wall -Wextra -Werror -O2 -s src/core.c src/nvml_diag.c src/win32_sys.c src/win32_ui.c src/win32_tray.c src/main.c -o gamepulse-mingw.exe -ladvapi32 -lpowrprof -luser32 -lgdi32 -lshell32
+          gamepulse-mingw.exe --selftest
+
+      - name: Safety Guardrails Static Audit
+        shell: pwsh
+        run: |
+          $src = (Get-ChildItem src -Filter *.c | Get-Content -Raw) -join "`n"
+          foreach ($bad in @('flushdns','CreateRemoteThread','WriteProcessMemory','VirtualAllocEx','SetWindowsHookEx','SetProcessWorkingSetSize','WinDefend')) {
+            if ($src -match [regex]::Escape($bad)) { throw "Forbidden API/pattern detected: $bad" }
+          }
+          Write-Host "MSVC binary size:" (Get-Item gamepulse.exe).Length "bytes"
+          Write-Host "Safety guardrails audit PASSED."
+
+      - name: Upload Compiled Binary Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GamePulse-win64
+          path: |
+            gamepulse.exe
+            gamepulse.ini
+            README.md
+            LICENSE
