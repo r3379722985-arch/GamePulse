@@ -2,13 +2,13 @@
 
 零依赖、纯 C11 编写的 **事件驱动 Windows 游戏性能调度器 + DXGI 帧时间 / NVML 显卡限频诊断器**（单文件极简无依赖，管理员 ETW 模式下空闲 0% CPU、0 唤醒；非管理员自动降级为轻量轮询）。
 
-## 核心能力（v0.5.7）
+## 核心能力（v0.7.3）
 
-1. **ETW DXGI 零注入帧时间引擎 + 卡顿根因归因**：仅在游戏运行期间按需开启 `Microsoft-Windows-DXGI` ETW 会话（日常空闲 0 事件），O(1) 直方图统计 **Avg FPS / 1% Low / 0.1% Low / P99**，捕获卡顿尖峰时自动对齐 NVML 限频掩码、可用内存与后台 CPU 抢占。
-2. **CPU 异构拓扑识别 + CPU Sets 后台精准钉核**：动态调用 `GetSystemCpuSetInformation` 自动识别 Intel 大小核（`EfficiencyClass`）或 AMD 双 CCD（`LastLevelCacheIndex`），游戏期间用 `SetProcessDefaultCpuSets` 将后台锁在 E-Core / 副 CCD，把 P-Core 与大缓存留给游戏；退出无损解除。
-3. **隐形“幕后抢核进程”捕获器**：对局与卡顿窗口内差分采样非游戏进程 CPU 时间（`GetProcessTimes`），自动揪出未在 `[throttle]` 名单里却在偷跑的高占用后台并写入战报。
-4. **EcoQoS + 后台低内存优先级 + 原生 Win32 设置面板 (`--tray` / `--settings`)**：不杀窗口、不丢文档、不碰游戏进程，双击托盘即开高 DPI 适配设置面板并即时热生效；电源方案与受节流后台 PID 均持久化至崩溃恢复快照 `state.ini`，异常强杀后重启或 `--restore` 均可自动兜底还原。
-5. **硬编码安全红线**：始终排除 NVIDIA 驱动、MSI Afterburner / RTSS、Steam、反作弊与 Windows 核心进程；零网络/DNS 干预、零 DLL 注入。
+1. **四维无损后台抑制 + Alt-Tab 焦点感知 + 高精度时钟（0.5ms）**：游戏启动瞬间将浏览器、网盘、索引器等后台移入 EcoQoS、低内存优先级、低磁盘 I/O 优先级（动态调用 `NtSetInformationProcess(ProcessIoPriority)` 消除读盘卡顿）与 E-Core / 副 CCD；不杀窗口、不丢文档、不碰游戏进程，退出无损还原。
+2. **离线 HTML + SVG 可视化战报 & `--compare` A/B 对比**：对局结束后自动生成单文件、零 JS 依赖的暗色 HTML 仪表盘（含 **Frametime 分布直方图 SVG** + **FPS / GPU 频率 / 温度 / 卡顿尖峰时间轴 SVG** + 抢核后台建议清单），配合 `--compare` 一键横向对比两次对局的 1% Low / P99 / 频率 / PowerCap 差异（调校小飞机降压曲线神器）。
+3. **笔记本电池保护 & 可选 MSI Afterburner 档位联动**：内置 `only_boost_power_on_ac = true` 电源检测，用电池时自动跳过高性能电源切换同时保留省电的后台节流；支持在配置中按需开启 `afterburner_game_profile` / `afterburner_idle_profile`（`1..5`），通过官方命令行无侵入切换小飞机档位并在崩溃恢复时同步回滚。
+4. **免 UAC 管理员开机托盘自启 + 崩溃恢复快照**：`--install-autostart` 通过 Task Scheduler XML 注册开机托盘自启（禁用电池阻断与 72 小时超时强杀，管理员运行一次即永久免 UAC 启用 ETW 0% CPU + DXGI）；电源方案、受节流后台 PID 与小飞机回滚档位全部持久化到原子快照 `state.ini`。
+5. **硬编码安全红线**：始终排除 NVIDIA 驱动、MSI Afterburner / RTSS、Steam、反作弊与 Windows 核心进程；零网络/DNS 干预、零 DLL 注入；支持 `[profile:game.exe]` 分游戏独立配置档与缺页/限频/抢核多维卡顿归因。
 
 ## 快速使用
 
@@ -16,7 +16,15 @@
 :: 托盘后台常驻（管理员运行可启用 ETW 0% CPU + DXGI 帧时间采样；双击托盘打开设置）
 gamepulse.exe --tray
 
-:: 打开原生设置面板 / 只读自检 / 预览 / 显卡快照 / 状态 / 恢复电源
+:: 注册/卸载免 UAC 开机托盘自启（管理员运行一次即可）
+gamepulse.exe --install-autostart
+gamepulse.exe --uninstall-autostart
+
+:: A/B 对比最近两次对局报告（或指定两个 JSON 文件）
+gamepulse.exe --compare
+gamepulse.exe --compare before.json after.json
+
+:: 其他常用命令
 gamepulse.exe --settings
 gamepulse.exe --selftest
 gamepulse.exe --dry-run

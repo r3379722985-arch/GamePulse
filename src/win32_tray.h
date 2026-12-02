@@ -7,6 +7,7 @@
 typedef struct {
     void (*on_toggle_pause)(void *user);
     void (*on_open_config)(void *user);
+    void (*on_open_latest_html)(void *user);
     void (*on_open_reports)(void *user);
     void (*on_exit)(void *user);
     void (*get_status_text)(char *out_buf, int cap, bool *out_paused, void *user);

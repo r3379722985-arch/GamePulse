@@ -14,6 +14,7 @@ typedef struct {
     void (*on_stop)(uint32_t pid, void *user);
     void (*on_present)(uint32_t pid, uint64_t qpc_ts, uint64_t qpc_freq, void *user);
     void (*on_monitor_ready)(bool etw_active, void *user);
+    void (*on_foreground_pid)(uint32_t fg_pid, void *user);
     void *user;
 } gp_monitor_callbacks_t;
 
@@ -41,15 +42,30 @@ typedef enum {
     GP_RESTORE_FAIL = 2
 } gp_restore_res_t;
 
-/* Native EcoQoS + Priority + Memory Priority + CPU Sets Pinning */
+/* Native EcoQoS + CPU Priority + Memory Priority + Disk I/O Priority + CPU Sets */
 bool gp_win32_throttle_pid(uint32_t pid, bool enable_ecoqos, gp_throttle_prio_t prio,
                            bool enable_mem_prio, uint32_t mem_prio,
+                           bool enable_io_prio, uint32_t io_prio,
                            const uint32_t *cpu_set_ids, size_t cpu_set_count,
                            uint32_t *out_orig_prio, uint32_t *out_orig_mem_prio,
-                           bool *out_ecoqos_applied, bool *out_cpu_sets_pinned);
+                           uint32_t *out_orig_io_prio, bool *out_ecoqos_applied,
+                           bool *out_cpu_sets_pinned, bool *out_io_prio_applied);
 gp_restore_res_t gp_win32_restore_pid(uint32_t pid, uint32_t orig_prio, uint32_t orig_mem_prio,
-                                      bool restore_ecoqos, bool restore_cpu_sets,
+                                      uint32_t orig_io_prio, bool restore_ecoqos,
+                                      bool restore_cpu_sets, bool restore_io_prio,
                                       const char *expected_name);
+
+/* AC / Battery Power Status & Optional MSI Afterburner Profile CLI */
+bool gp_win32_can_throttle_io_prio(void);
+bool gp_win32_set_high_res_timer(bool enable, uint32_t *out_period_100ns);
+uint32_t gp_win32_query_page_faults(uint32_t pid);
+bool gp_win32_is_on_ac_power(void);
+bool gp_win32_trigger_afterburner_profile(const char *ab_path, uint32_t profile_num);
+
+/* UAC-Free Task Scheduler Auto-Start */
+bool gp_win32_install_autostart(bool highest_privileges);
+bool gp_win32_uninstall_autostart(void);
+bool gp_win32_is_autostart_installed(void);
 
 /* Native Power Scheme management via powrprof.lib */
 bool gp_win32_get_active_power_guid(char *out_guid, size_t out_cap);
@@ -82,8 +98,14 @@ void gp_win32_dir_watch_close(void *watch_handle);
 
 bool gp_win32_get_file_mtime(const char *path, uint64_t *out_mtime);
 bool gp_win32_get_exe_dir(char *out_dir, size_t out_cap);
+bool gp_win32_get_exe_path(char *out_path, size_t out_cap);
 
-bool gp_win32_save_session_report(const char *game_name, const char *json_text, char *out_path, size_t out_cap);
+bool gp_win32_save_session_report(const char *game_name, const char *json_text,
+                                  const char *html_text, char *out_json_path, size_t json_cap,
+                                  char *out_html_path, size_t html_cap);
+bool gp_win32_read_text_file(const char *utf8_path, char **out_buf);
+bool gp_win32_find_latest_json_reports(char *out_older, size_t cap_a, char *out_newer, size_t cap_b);
+bool gp_win32_open_latest_html_report(void);
 void gp_win32_open_reports_folder(void);
 void gp_win32_open_file_in_editor(const char *utf8_path);
 void gp_win32_hide_console(void);
