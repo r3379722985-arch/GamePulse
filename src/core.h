@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define GP_VERSION          "0.5.7"
+#define GP_VERSION          "0.8.0"
 #define GP_MAX_NAME_LEN     64
 #define GP_MAX_PATH_UTF8    1024
 #define GP_MAX_LIST_ITEMS   128
@@ -15,6 +15,9 @@
 #define GP_MAX_CPU_SETS     256
 #define GP_FT_HIST_BUCKETS  5000   /* 0.0 ms .. 499.9 ms at 0.1 ms resolution */
 #define GP_MAX_SUSPECT_HOGS 8
+#define GP_MAX_TIMELINE_PTS 360
+#define GP_MAX_PROFILES     32
+#define GP_MAX_EXTRA_THROTTLE 32
 
 /* Official NVIDIA NVML clock throttle reason bitmask */
 #define GP_THROTTLE_GPU_IDLE         0x0000000000000001ULL
@@ -33,6 +36,12 @@
 #define GP_MEM_PRIO_LOW          2u
 #define GP_MEM_PRIO_BELOW_NORMAL 4u
 #define GP_MEM_PRIO_NORMAL       5u
+
+/* Win32 NT IO_PRIORITY_HINT values (ProcessIoPriority = 33) */
+#define GP_IO_PRIO_VERY_LOW      0u
+#define GP_IO_PRIO_LOW           1u
+#define GP_IO_PRIO_NORMAL        2u
+#define GP_IO_PRIO_KEEP          255u
 
 typedef enum {
     GP_PRIO_KEEP = 0,
@@ -75,34 +84,70 @@ typedef struct {
 
     bool enable_ecoqos;
     bool enable_mem_priority;
+    bool enable_io_priority;
     bool enable_cpu_sets;
+    bool enable_focus_aware;
+    bool enable_high_res_timer;
     bool switch_power_plan;
+    bool only_boost_power_on_ac;
     bool extreme_power_tweaks;
     bool enable_gpu_telemetry;
     bool enable_frametime_etw;
     bool enable_hog_detector;
     bool hot_reload_config;
     bool save_session_reports;
+    bool save_html_reports;
     gp_throttle_prio_t throttle_priority;
     uint32_t throttle_mem_priority;
+    uint32_t throttle_io_priority;
     uint32_t stutter_threshold_ms;
     char power_plan_name[GP_MAX_NAME_LEN];
+    uint32_t afterburner_game_profile; /* 0 = disabled, 1..5 */
+    uint32_t afterburner_idle_profile; /* 0 = disabled, 1..5 */
+    char afterburner_path[GP_MAX_PATH_UTF8];
     uint32_t fallback_poll_ms;
     uint32_t telemetry_interval_ms;
 } gp_config_t;
 
 typedef struct {
+    char game_name[GP_MAX_NAME_LEN];
+    bool has_stutter_threshold_ms;
+    uint32_t stutter_threshold_ms;
+    bool has_extreme_power_tweaks;
+    bool extreme_power_tweaks;
+    bool has_ab_game_profile;
+    uint32_t afterburner_game_profile;
+    bool has_ab_idle_profile;
+    uint32_t afterburner_idle_profile;
+    bool has_high_res_timer;
+    bool enable_high_res_timer;
+    char extra_throttle[GP_MAX_EXTRA_THROTTLE][GP_MAX_NAME_LEN];
+    size_t extra_throttle_count;
+} gp_game_profile_t;
+
+typedef struct {
+    gp_config_t base_cfg;
+    gp_game_profile_t profiles[GP_MAX_PROFILES];
+    size_t profile_count;
+} gp_config_bundle_t;
+
+typedef struct {
     uint32_t pid;
     uint32_t orig_priority;
     uint32_t orig_mem_priority;
+    uint32_t orig_io_priority;
     bool ecoqos_applied;
     bool cpu_sets_pinned;
+    bool io_prio_applied;
+    bool focus_lifted;
     char name[GP_MAX_NAME_LEN];
 } gp_throttled_entry_t;
 
 typedef struct {
     uint32_t pid;
     uint64_t last_present_qpc;
+    uint32_t last_page_faults;
+    uint32_t recent_pf_delta;
     char name[GP_MAX_NAME_LEN];
 } gp_game_entry_t;
 
@@ -146,6 +191,7 @@ typedef struct {
     uint32_t stutter_gpu_power;
     uint32_t stutter_ram_low;
     uint32_t stutter_cpu_hog;
+    uint32_t stutter_page_faults;
 } gp_frametime_stats_t;
 
 typedef struct {
@@ -164,6 +210,16 @@ typedef struct {
     uint32_t hits;
     bool during_stutter;
 } gp_hog_entry_t;
+
+typedef struct {
+    uint32_t elapsed_sec;
+    uint32_t fps_x10;
+    uint32_t gpu_core_mhz;
+    uint32_t gpu_temp_c;
+    uint32_t gpu_power_w_x10;
+    uint32_t stutters;
+    uint8_t throttle_flags; /* bit0=PowerCap, bit1=Thermal/HW */
+} gp_timeline_point_t;
 
 typedef struct {
     char game_name[GP_MAX_NAME_LEN];
@@ -191,10 +247,19 @@ typedef struct {
     gp_frametime_stats_t ft;
     gp_hog_entry_t hogs[GP_MAX_SUSPECT_HOGS];
     size_t hog_count;
+    gp_timeline_point_t timeline[GP_MAX_TIMELINE_PTS];
+    size_t timeline_count;
 } gp_session_stats_t;
 
-/* Config */
+/* Config & Per-Game Profiles ([profile:game.exe]) */
 void gp_config_init_defaults(gp_config_t *cfg);
+void gp_config_bundle_init(gp_config_bundle_t *b);
+bool gp_config_bundle_parse_text(gp_config_bundle_t *b, const char *text);
+bool gp_config_bundle_load_file(gp_config_bundle_t *b, const char *path);
+size_t gp_config_bundle_format_ini(const gp_config_bundle_t *b, char *out, size_t cap);
+bool gp_config_bundle_save_file(const gp_config_bundle_t *b, const char *path);
+const gp_game_profile_t *gp_config_find_profile(const gp_config_bundle_t *b, const char *game_name);
+void gp_config_resolve_for_game(const gp_config_bundle_t *b, const char *game_name, gp_config_t *out_cfg);
 bool gp_config_parse_text(gp_config_t *cfg, const char *text);
 bool gp_config_load_file(gp_config_t *cfg, const char *path);
 size_t gp_config_format_ini(const gp_config_t *cfg, char *out, size_t cap);
@@ -221,8 +286,9 @@ bool gp_state_is_active_game_pid(const gp_state_t *st, uint32_t pid);
 gp_game_entry_t *gp_state_find_game(gp_state_t *st, uint32_t pid);
 gp_action_t gp_state_prune_unwatched_games(gp_state_t *st, const gp_config_t *cfg);
 bool gp_state_record_throttled(gp_state_t *st, uint32_t pid, uint32_t orig_priority,
-                               uint32_t orig_mem_priority, bool ecoqos_applied,
-                               bool cpu_sets_pinned, const char *proc_name);
+                               uint32_t orig_mem_priority, uint32_t orig_io_priority,
+                               bool ecoqos_applied, bool cpu_sets_pinned,
+                               bool io_prio_applied, const char *proc_name);
 bool gp_state_remove_throttled(gp_state_t *st, uint32_t pid);
 bool gp_state_is_throttled(const gp_state_t *st, uint32_t pid);
 void gp_state_clear_throttled(gp_state_t *st);
@@ -232,12 +298,17 @@ void gp_ft_reset(gp_frametime_stats_t *ft);
 bool gp_ft_record_ms(gp_frametime_stats_t *ft, double dt_ms, uint32_t stutter_threshold_ms);
 void gp_ft_attribute_stutter(gp_frametime_stats_t *ft, const gp_gpu_sample_t *last_gpu,
                              uint32_t free_ram_mb);
+void gp_ft_attribute_stutter_ex(gp_frametime_stats_t *ft, const gp_gpu_sample_t *last_gpu,
+                                uint32_t free_ram_mb, uint32_t page_fault_delta);
 bool gp_ft_compute_summary(const gp_frametime_stats_t *ft, gp_frametime_summary_t *out);
 
 /* Session Telemetry, Suspect Hog Tracking & JSON Report */
 void gp_session_reset(gp_session_stats_t *ss, const char *game_name, uint64_t now_ms, uint32_t free_ram_mb);
 void gp_session_record_sample(gp_session_stats_t *ss, const gp_gpu_sample_t *gpu,
                               uint32_t free_ram_mb, size_t throttled_count);
+void gp_session_record_timeline(gp_session_stats_t *ss, uint32_t elapsed_sec,
+                                uint32_t fps_x10, const gp_gpu_sample_t *gpu,
+                                uint32_t stutter_delta);
 void gp_session_record_hog(gp_session_stats_t *ss, const char *proc_name,
                            double cpu_pct, bool during_stutter);
 void gp_format_throttle_mask(uint64_t mask, char *out, size_t cap);
@@ -248,9 +319,45 @@ bool gp_is_valid_guid_str(const char *s);
 
 typedef struct {
     char prev_power_guid[GP_MAX_GUID_STR];
+    uint32_t afterburner_idle_profile;
+    char afterburner_path[GP_MAX_PATH_UTF8];
     gp_throttled_entry_t throttled[GP_MAX_THROTTLED];
     size_t throttled_count;
 } gp_state_snapshot_t;
+
+typedef struct {
+    bool valid;
+    char game[GP_MAX_NAME_LEN];
+    char gpu_name[96];
+    uint64_t duration_sec;
+    uint32_t ram_min_free_mb;
+    uint64_t total_frames;
+    double avg_fps;
+    double low_1_fps;
+    double low_01_fps;
+    double avg_ms;
+    double p99_ms;
+    uint32_t stutter_spikes;
+    uint32_t gpu_samples;
+    uint32_t avg_temp_c;
+    uint32_t max_temp_c;
+    uint32_t avg_core_mhz;
+    uint32_t min_core_mhz;
+    double avg_power_w;
+    double power_cap_pct;
+    double thermal_pct;
+    char verdict[256];
+} gp_report_summary_t;
+
+/* Report JSON Parser & A/B Session Comparison (--compare) */
+bool gp_report_parse_json(const char *json_text, gp_report_summary_t *out);
+size_t gp_report_format_compare(const gp_report_summary_t *a, const char *label_a,
+                                const gp_report_summary_t *b, const char *label_b,
+                                char *out, size_t cap);
+
+/* Windows Task Scheduler XML Generator (UAC-Free Admin Auto-Start) */
+size_t gp_format_autostart_xml(const char *exe_path, const char *work_dir,
+                               bool highest_privileges, char *out, size_t cap);
 
 /* Crash-Safe State Snapshot (Power GUID + Throttled PIDs) */
 size_t gp_snapshot_format(const gp_state_snapshot_t *snap, char *out, size_t cap);

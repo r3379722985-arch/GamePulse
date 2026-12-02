@@ -23,6 +23,7 @@
 #define IDM_SETTINGS     1006
 #define IDM_OPEN_CFG     1003
 #define IDM_OPEN_REPORTS 1004
+#define IDM_OPEN_HTML    1007
 #define IDM_EXIT         1005
 
 static CRITICAL_SECTION g_tray_lock;
@@ -72,7 +73,8 @@ static void show_context_menu(HWND hwnd) {
     AppendMenuW(menu, MF_STRING, IDM_PAUSE, paused ? L"Resume Monitoring" : L"Pause Monitoring");
     AppendMenuW(menu, MF_STRING, IDM_SETTINGS, L"Settings...");
     AppendMenuW(menu, MF_STRING, IDM_OPEN_CFG, L"Edit gamepulse.ini (Notepad)");
-    AppendMenuW(menu, MF_STRING, IDM_OPEN_REPORTS, L"Open Session Reports");
+    AppendMenuW(menu, MF_STRING, IDM_OPEN_HTML, L"Open Latest Report (HTML)");
+    AppendMenuW(menu, MF_STRING, IDM_OPEN_REPORTS, L"Open Reports Folder");
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(menu, MF_STRING, IDM_EXIT, L"Exit & Restore");
 
@@ -121,6 +123,9 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             break;
         case IDM_OPEN_CFG:
             if (g_cbs.on_open_config) g_cbs.on_open_config(g_cbs.user);
+            break;
+        case IDM_OPEN_HTML:
+            if (g_cbs.on_open_latest_html) g_cbs.on_open_latest_html(g_cbs.user);
             break;
         case IDM_OPEN_REPORTS:
             if (g_cbs.on_open_reports) g_cbs.on_open_reports(g_cbs.user);

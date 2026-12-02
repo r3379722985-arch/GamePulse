@@ -223,18 +223,28 @@ void gp_config_init_defaults(gp_config_t *cfg) {
     memset(cfg, 0, sizeof(*cfg));
     cfg->enable_ecoqos = true;
     cfg->enable_mem_priority = true;
+    cfg->enable_io_priority = true;
     cfg->enable_cpu_sets = true;
+    cfg->enable_focus_aware = true;
+    cfg->enable_high_res_timer = false;
     cfg->switch_power_plan = true;
+    cfg->only_boost_power_on_ac = true;
     cfg->extreme_power_tweaks = false;
     cfg->enable_gpu_telemetry = true;
     cfg->enable_frametime_etw = true;
     cfg->enable_hog_detector = true;
     cfg->hot_reload_config = true;
     cfg->save_session_reports = true;
+    cfg->save_html_reports = true;
     cfg->throttle_priority = GP_PRIO_BELOW_NORMAL;
     cfg->throttle_mem_priority = GP_MEM_PRIO_VERY_LOW;
+    cfg->throttle_io_priority = GP_IO_PRIO_VERY_LOW;
     cfg->stutter_threshold_ms = 25u;
     copy_str_trunc(cfg->power_plan_name, sizeof(cfg->power_plan_name), "GamePulse-Performance");
+    cfg->afterburner_game_profile = 0u;
+    cfg->afterburner_idle_profile = 0u;
+    copy_str_trunc(cfg->afterburner_path, sizeof(cfg->afterburner_path),
+                   "C:\\Program Files (x86)\\MSI Afterburner\\MSIAfterburner.exe");
     cfg->fallback_poll_ms = 2000;
     cfg->telemetry_interval_ms = 1000;
 
@@ -367,8 +377,35 @@ bool gp_config_parse_text(gp_config_t *cfg, const char *text) {
                 cfg->enable_hog_detector = parse_bool_key(key, val, cfg->enable_hog_detector);
             } else if (gp_str_ieq(key, "hot_reload_config")) {
                 cfg->hot_reload_config = parse_bool_key(key, val, cfg->hot_reload_config);
+            } else if (gp_str_ieq(key, "enable_focus_aware")) {
+                cfg->enable_focus_aware = parse_bool_key(key, val, cfg->enable_focus_aware);
+            } else if (gp_str_ieq(key, "enable_high_res_timer")) {
+                cfg->enable_high_res_timer = parse_bool_key(key, val, cfg->enable_high_res_timer);
+            } else if (gp_str_ieq(key, "enable_io_priority")) {
+                cfg->enable_io_priority = parse_bool_key(key, val, cfg->enable_io_priority);
+            } else if (gp_str_ieq(key, "only_boost_power_on_ac")) {
+                cfg->only_boost_power_on_ac = parse_bool_key(key, val, cfg->only_boost_power_on_ac);
             } else if (gp_str_ieq(key, "save_session_reports")) {
                 cfg->save_session_reports = parse_bool_key(key, val, cfg->save_session_reports);
+            } else if (gp_str_ieq(key, "save_html_reports")) {
+                cfg->save_html_reports = parse_bool_key(key, val, cfg->save_html_reports);
+            } else if (gp_str_ieq(key, "throttle_io_priority")) {
+                if (gp_str_ieq(val, "very_low") || gp_str_ieq(val, "0")) cfg->throttle_io_priority = GP_IO_PRIO_VERY_LOW;
+                else if (gp_str_ieq(val, "low") || gp_str_ieq(val, "1")) cfg->throttle_io_priority = GP_IO_PRIO_LOW;
+                else if (gp_str_ieq(val, "keep")) cfg->throttle_io_priority = GP_IO_PRIO_KEEP;
+                else fprintf(stderr, "[Config][WARN] Invalid throttle_io_priority '%s' (use keep|very_low|low).\n", val);
+            } else if (gp_str_ieq(key, "afterburner_game_profile")) {
+                char *endp = NULL;
+                long pnum = strtol(val, &endp, 10);
+                if (endp != val && *endp == '\0' && pnum >= 0 && pnum <= 5) cfg->afterburner_game_profile = (uint32_t)pnum;
+                else fprintf(stderr, "[Config][WARN] Invalid afterburner_game_profile '%s' (expected 0..5).\n", val);
+            } else if (gp_str_ieq(key, "afterburner_idle_profile")) {
+                char *endp = NULL;
+                long pnum = strtol(val, &endp, 10);
+                if (endp != val && *endp == '\0' && pnum >= 0 && pnum <= 5) cfg->afterburner_idle_profile = (uint32_t)pnum;
+                else fprintf(stderr, "[Config][WARN] Invalid afterburner_idle_profile '%s' (expected 0..5).\n", val);
+            } else if (gp_str_ieq(key, "afterburner_path") && val[0] != '\0') {
+                copy_str_trunc(cfg->afterburner_path, sizeof(cfg->afterburner_path), val);
             } else if (gp_str_ieq(key, "power_plan_name") && val[0] != '\0') {
                 copy_str_trunc(cfg->power_plan_name, sizeof(cfg->power_plan_name), val);
             } else if (gp_str_ieq(key, "throttle_priority")) {
@@ -476,6 +513,8 @@ gp_action_t gp_state_on_proc_start(gp_state_t *st, const gp_config_t *cfg,
         if (!state_has_game_pid(st, pid) && st->active_game_count < GP_MAX_ACTIVE_GAMES) {
             st->active_games[st->active_game_count].pid = pid;
             st->active_games[st->active_game_count].last_present_qpc = 0;
+            st->active_games[st->active_game_count].last_page_faults = 0;
+            st->active_games[st->active_game_count].recent_pf_delta = 0;
             copy_str_trunc(st->active_games[st->active_game_count].name, GP_MAX_NAME_LEN, base);
             st->active_game_count++;
             if (!st->boost_active) {
@@ -560,15 +599,19 @@ gp_action_t gp_state_prune_unwatched_games(gp_state_t *st, const gp_config_t *cf
 }
 
 bool gp_state_record_throttled(gp_state_t *st, uint32_t pid, uint32_t orig_priority,
-                               uint32_t orig_mem_priority, bool ecoqos_applied,
-                               bool cpu_sets_pinned, const char *proc_name) {
+                               uint32_t orig_mem_priority, uint32_t orig_io_priority,
+                               bool ecoqos_applied, bool cpu_sets_pinned,
+                               bool io_prio_applied, const char *proc_name) {
     if (!st || pid == 0 || gp_state_is_throttled(st, pid)) return false;
     if (st->throttled_count >= GP_MAX_THROTTLED) return false;
     st->throttled[st->throttled_count].pid = pid;
     st->throttled[st->throttled_count].orig_priority = orig_priority;
     st->throttled[st->throttled_count].orig_mem_priority = orig_mem_priority;
+    st->throttled[st->throttled_count].orig_io_priority = orig_io_priority;
     st->throttled[st->throttled_count].ecoqos_applied = ecoqos_applied;
     st->throttled[st->throttled_count].cpu_sets_pinned = cpu_sets_pinned;
+    st->throttled[st->throttled_count].io_prio_applied = io_prio_applied;
+    st->throttled[st->throttled_count].focus_lifted = false;
     copy_str_trunc(st->throttled[st->throttled_count].name, GP_MAX_NAME_LEN, gp_basename(proc_name));
     st->throttled_count++;
     return true;
@@ -794,6 +837,7 @@ size_t gp_session_format_json(const gp_session_stats_t *ss, const char *gpu_name
         "    \"stutter_causes\": {\n"
         "      \"gpu_thermal\": %u,\n"
         "      \"gpu_power_cap\": %u,\n"
+        "      \"page_faults\": %u,\n"
         "      \"ram_low\": %u,\n"
         "      \"cpu_hog\": %u\n"
         "    }\n"
@@ -820,7 +864,7 @@ size_t gp_session_format_json(const gp_session_stats_t *ss, const char *gpu_name
         (unsigned long long)ss->ft.total_frames,
         fts.avg_fps, fts.low_1_fps, fts.low_01_fps, fts.avg_ms, fts.p99_ms, fts.max_ms,
         ss->ft.stutter_count,
-        ss->ft.stutter_gpu_thermal, ss->ft.stutter_gpu_power, ss->ft.stutter_ram_low, ss->ft.stutter_cpu_hog,
+        ss->ft.stutter_gpu_thermal, ss->ft.stutter_gpu_power, ss->ft.stutter_page_faults, ss->ft.stutter_ram_low, ss->ft.stutter_cpu_hog,
         esc_gpu, ss->gpu_samples, ss->active_gpu_samples,
         avg_temp, ss->max_temp_c, avg_clk, ss->min_core_mhz, ss->max_core_mhz,
         avg_w, max_w, lim_w, pwr_pct, thm_pct, ss->hw_slowdown_hits);
@@ -877,7 +921,8 @@ static size_t append_fmt(char *out, size_t cap, size_t pos, const char *s) {
 size_t gp_config_format_ini(const gp_config_t *cfg, char *out, size_t cap) {
     const char *prio_s = "below_normal";
     const char *mem_s  = "very_low";
-    char hdr[1024];
+    const char *io_s   = "very_low";
+    char hdr[2048];
     size_t pos = 0;
     size_t i;
 
@@ -891,42 +936,64 @@ size_t gp_config_format_ini(const gp_config_t *cfg, char *out, size_t cap) {
     else if (cfg->throttle_mem_priority == GP_MEM_PRIO_BELOW_NORMAL) mem_s = "below_normal";
     else if (cfg->throttle_mem_priority == GP_MEM_PRIO_KEEP) mem_s = "keep";
 
+    if (cfg->throttle_io_priority == GP_IO_PRIO_LOW) io_s = "low";
+    else if (cfg->throttle_io_priority == GP_IO_PRIO_KEEP) io_s = "keep";
+
     snprintf(hdr, sizeof(hdr),
         "# GamePulse v%s Configuration\n"
-        "# Hard-protected: NVIDIA drivers, MSI Afterburner, RTSS, Steam, Anti-Cheat, Windows core\n\n"
+        "# Hard-protected: NVIDIA drivers, MSI Afterburner, RTSS, Steam, Anti-Cheat, Windows core\n"
+        "# Note: inline comments (# or ;) require preceding whitespace (e.g. 'value ; comment')\n\n"
         "[general]\n"
         "enable_ecoqos = %s\n"
         "enable_mem_priority = %s\n"
+        "enable_io_priority = %s\n"
         "enable_cpu_sets = %s\n"
+        "enable_focus_aware = %s\n"
+        "enable_high_res_timer = %s\n"
         "switch_power_plan = %s\n"
+        "only_boost_power_on_ac = %s\n"
         "extreme_power_tweaks = %s\n"
         "enable_gpu_telemetry = %s\n"
         "enable_frametime_etw = %s\n"
         "enable_hog_detector = %s\n"
         "hot_reload_config = %s\n"
         "save_session_reports = %s\n"
+        "save_html_reports = %s\n"
         "throttle_priority = %s\n"
         "throttle_mem_priority = %s\n"
+        "throttle_io_priority = %s\n"
         "stutter_threshold_ms = %u\n"
         "power_plan_name = %s\n"
+        "afterburner_game_profile = %u\n"
+        "afterburner_idle_profile = %u\n"
+        "afterburner_path = %s\n"
         "fallback_poll_ms = %u\n"
         "telemetry_interval_ms = %u\n\n"
         "[games]\n",
         GP_VERSION,
         cfg->enable_ecoqos ? "true" : "false",
         cfg->enable_mem_priority ? "true" : "false",
+        cfg->enable_io_priority ? "true" : "false",
         cfg->enable_cpu_sets ? "true" : "false",
+        cfg->enable_focus_aware ? "true" : "false",
+        cfg->enable_high_res_timer ? "true" : "false",
         cfg->switch_power_plan ? "true" : "false",
+        cfg->only_boost_power_on_ac ? "true" : "false",
         cfg->extreme_power_tweaks ? "true" : "false",
         cfg->enable_gpu_telemetry ? "true" : "false",
         cfg->enable_frametime_etw ? "true" : "false",
         cfg->enable_hog_detector ? "true" : "false",
         cfg->hot_reload_config ? "true" : "false",
         cfg->save_session_reports ? "true" : "false",
+        cfg->save_html_reports ? "true" : "false",
         prio_s,
         mem_s,
+        io_s,
         cfg->stutter_threshold_ms ? cfg->stutter_threshold_ms : 25u,
         cfg->power_plan_name[0] ? cfg->power_plan_name : "GamePulse-Performance",
+        cfg->afterburner_game_profile,
+        cfg->afterburner_idle_profile,
+        cfg->afterburner_path[0] ? cfg->afterburner_path : "C:\\Program Files (x86)\\MSI Afterburner\\MSIAfterburner.exe",
         cfg->fallback_poll_ms ? cfg->fallback_poll_ms : 2000u,
         cfg->telemetry_interval_ms ? cfg->telemetry_interval_ms : 1000u);
 
@@ -982,6 +1049,325 @@ bool gp_config_save_file(const gp_config_t *cfg, const char *path) {
     buf = (char *)malloc(32768);
     if (!buf) return false;
     len = gp_config_format_ini(cfg, buf, 32768);
+    if (len == 0) {
+        free(buf);
+        return false;
+    }
+
+    fp = open_utf8_wb(tmp_path);
+    if (!fp) {
+        free(buf);
+        return false;
+    }
+    ok = (fwrite(buf, 1, len, fp) == len) && (fflush(fp) == 0);
+    fclose(fp);
+    free(buf);
+
+    if (!ok) {
+        remove(tmp_path);
+        return false;
+    }
+    return atomic_replace_utf8(tmp_path, path);
+}
+
+
+/* ==================== PER-GAME PROFILES ([profile:game.exe]) ==================== */
+void gp_config_bundle_init(gp_config_bundle_t *b) {
+    if (!b) return;
+    memset(b, 0, sizeof(*b));
+    gp_config_init_defaults(&b->base_cfg);
+}
+
+static bool gp_str_nieq(const char *a, const char *b, size_t n) {
+    size_t i = 0;
+    if (!a || !b) return false;
+    while (i < n && *a && *b) {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return false;
+        a++; b++; i++;
+    }
+    return i == n;
+}
+
+static gp_game_profile_t *bundle_get_or_create_profile(gp_config_bundle_t *b, const char *raw_game) {
+    char norm[GP_MAX_NAME_LEN];
+    size_t i;
+    normalize_exe_name(norm, sizeof(norm), raw_game);
+    if (norm[0] == '\0') return NULL;
+    for (i = 0; i < b->profile_count; i++) {
+        if (gp_str_ieq(b->profiles[i].game_name, norm)) return &b->profiles[i];
+    }
+    if (b->profile_count >= GP_MAX_PROFILES) return NULL;
+    {
+        gp_game_profile_t *p = &b->profiles[b->profile_count++];
+        memset(p, 0, sizeof(*p));
+        copy_str_trunc(p->game_name, sizeof(p->game_name), norm);
+        return p;
+    }
+}
+
+static void profile_add_extra_throttle(gp_game_profile_t *prof, const char *raw) {
+    char norm[GP_MAX_NAME_LEN];
+    size_t i;
+    if (!prof || prof->extra_throttle_count >= GP_MAX_EXTRA_THROTTLE) return;
+    normalize_exe_name(norm, sizeof(norm), raw);
+    if (norm[0] == '\0' || gp_is_hard_protected(norm)) return;
+    for (i = 0; i < prof->extra_throttle_count; i++) {
+        if (gp_str_ieq(prof->extra_throttle[i], norm)) return;
+    }
+    copy_str_trunc(prof->extra_throttle[prof->extra_throttle_count++], GP_MAX_NAME_LEN, norm);
+}
+
+bool gp_config_bundle_parse_text(gp_config_bundle_t *b, const char *text) {
+    char section[128] = "";
+    gp_game_profile_t *cur_prof = NULL;
+    char *base_lines;
+    size_t base_pos = 0;
+    const size_t base_cap = 32768u;
+    const char *p;
+    bool cleared_games = false;
+    bool cleared_throttle = false;
+    bool cleared_protect = false;
+
+    if (!b || !text) return false;
+    base_lines = (char *)calloc(1, base_cap);
+    if (!base_lines) return false;
+
+    if ((unsigned char)text[0] == 0xEF &&
+        (unsigned char)text[1] == 0xBB &&
+        (unsigned char)text[2] == 0xBF) {
+        text += 3;
+    }
+
+    p = text;
+    while (*p) {
+        char line[2048];
+        size_t len = 0;
+        char *eq;
+
+        while (*p && *p != '\n' && *p != '\r') {
+            if (len + 1 < sizeof(line)) line[len++] = *p;
+            p++;
+        }
+        line[len] = '\0';
+        while (*p == '\r' || *p == '\n') p++;
+
+        {
+            size_t ci;
+            for (ci = 0; line[ci] != '\0'; ci++) {
+                if ((line[ci] == '#' || line[ci] == ';') &&
+                    (ci == 0 || isspace((unsigned char)line[ci - 1]))) {
+                    line[ci] = '\0';
+                    break;
+                }
+            }
+        }
+        trim_inplace(line);
+        if (line[0] == '\0') continue;
+
+        if (line[0] == '[') {
+            char *end = strchr(line, ']');
+            if (end) {
+                *end = '\0';
+                copy_str_trunc(section, sizeof(section), line + 1);
+                trim_inplace(section);
+                cur_prof = NULL;
+                if (gp_str_ieq(section, "games") && !cleared_games) {
+                    b->base_cfg.game_count = 0;
+                    cleared_games = true;
+                    base_pos = append_fmt(base_lines, base_cap, base_pos, "[games]\n");
+                } else if (gp_str_ieq(section, "throttle") && !cleared_throttle) {
+                    b->base_cfg.throttle_count = 0;
+                    cleared_throttle = true;
+                    base_pos = append_fmt(base_lines, base_cap, base_pos, "[throttle]\n");
+                } else if (gp_str_ieq(section, "protect") && !cleared_protect) {
+                    b->base_cfg.user_protect_count = 0;
+                    cleared_protect = true;
+                    base_pos = append_fmt(base_lines, base_cap, base_pos, "[protect]\n");
+                } else if (gp_str_nieq(section, "profile:", 8)) {
+                    cur_prof = bundle_get_or_create_profile(b, section + 8);
+                    if (cur_prof) {
+                        memset(cur_prof->extra_throttle, 0, sizeof(cur_prof->extra_throttle));
+                        cur_prof->extra_throttle_count = 0;
+                        cur_prof->has_stutter_threshold_ms = false;
+                        cur_prof->has_extreme_power_tweaks = false;
+                        cur_prof->has_ab_game_profile = false;
+                        cur_prof->has_ab_idle_profile = false;
+                        cur_prof->has_high_res_timer = false;
+                    }
+                } else {
+                    char shdr[140];
+                    snprintf(shdr, sizeof(shdr), "[%s]\n", section);
+                    base_pos = append_fmt(base_lines, base_cap, base_pos, shdr);
+                }
+            }
+            continue;
+        }
+
+        if (cur_prof) {
+            eq = strchr(line, '=');
+            if (!eq) {
+                profile_add_extra_throttle(cur_prof, line);
+                continue;
+            }
+            *eq = '\0';
+            {
+                char *key = line;
+                char *val = eq + 1;
+                trim_inplace(key);
+                trim_inplace(val);
+                if (gp_str_ieq(key, "stutter_threshold_ms")) {
+                    char *endp = NULL;
+                    long ms = strtol(val, &endp, 10);
+                    if (endp != val && *endp == '\0' && ms >= 10 && ms <= 200) {
+                        cur_prof->has_stutter_threshold_ms = true;
+                        cur_prof->stutter_threshold_ms = (uint32_t)ms;
+                    }
+                } else if (gp_str_ieq(key, "extreme_power_tweaks")) {
+                    cur_prof->has_extreme_power_tweaks = true;
+                    cur_prof->extreme_power_tweaks = parse_bool_key(key, val, b->base_cfg.extreme_power_tweaks);
+                } else if (gp_str_ieq(key, "enable_high_res_timer")) {
+                    cur_prof->has_high_res_timer = true;
+                    cur_prof->enable_high_res_timer = parse_bool_key(key, val, b->base_cfg.enable_high_res_timer);
+                } else if (gp_str_ieq(key, "afterburner_game_profile")) {
+                    char *endp = NULL;
+                    long pnum = strtol(val, &endp, 10);
+                    if (endp != val && *endp == '\0' && pnum >= 0 && pnum <= 5) {
+                        cur_prof->has_ab_game_profile = true;
+                        cur_prof->afterburner_game_profile = (uint32_t)pnum;
+                    }
+                } else if (gp_str_ieq(key, "afterburner_idle_profile")) {
+                    char *endp = NULL;
+                    long pnum = strtol(val, &endp, 10);
+                    if (endp != val && *endp == '\0' && pnum >= 0 && pnum <= 5) {
+                        cur_prof->has_ab_idle_profile = true;
+                        cur_prof->afterburner_idle_profile = (uint32_t)pnum;
+                    }
+                } else if (gp_str_ieq(key, "throttle") || gp_str_ieq(key, "extra_throttle")) {
+                    profile_add_extra_throttle(cur_prof, val);
+                }
+            }
+            continue;
+        }
+
+        base_pos = append_fmt(base_lines, base_cap, base_pos, line);
+        base_pos = append_fmt(base_lines, base_cap, base_pos, "\n");
+    }
+
+    gp_config_parse_text(&b->base_cfg, base_lines);
+    free(base_lines);
+    return true;
+}
+
+bool gp_config_bundle_load_file(gp_config_bundle_t *b, const char *path) {
+    FILE *fp;
+    long sz;
+    char *buf;
+    size_t nread;
+    bool ok;
+
+    if (!b || !path) return false;
+    fp = open_utf8_rb(path);
+    if (!fp) return false;
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return false; }
+    sz = ftell(fp);
+    if (sz < 0 || sz > 1024 * 1024) { fclose(fp); return false; }
+    rewind(fp);
+
+    buf = (char *)malloc((size_t)sz + 1);
+    if (!buf) { fclose(fp); return false; }
+    nread = fread(buf, 1, (size_t)sz, fp);
+    fclose(fp);
+    buf[nread] = '\0';
+
+    ok = gp_config_bundle_parse_text(b, buf);
+    free(buf);
+    return ok;
+}
+
+const gp_game_profile_t *gp_config_find_profile(const gp_config_bundle_t *b, const char *game_name) {
+    const char *base;
+    size_t i;
+    if (!b || !game_name || game_name[0] == '\0') return NULL;
+    base = gp_basename(game_name);
+    for (i = 0; i < b->profile_count; i++) {
+        if (gp_str_ieq(b->profiles[i].game_name, base)) return &b->profiles[i];
+    }
+    return NULL;
+}
+
+void gp_config_resolve_for_game(const gp_config_bundle_t *b, const char *game_name, gp_config_t *out_cfg) {
+    const gp_game_profile_t *prof;
+    size_t i;
+    if (!b || !out_cfg) return;
+    *out_cfg = b->base_cfg;
+    prof = gp_config_find_profile(b, game_name);
+    if (!prof) return;
+
+    if (prof->has_stutter_threshold_ms) out_cfg->stutter_threshold_ms = prof->stutter_threshold_ms;
+    if (prof->has_extreme_power_tweaks) out_cfg->extreme_power_tweaks = prof->extreme_power_tweaks;
+    if (prof->has_ab_game_profile) out_cfg->afterburner_game_profile = prof->afterburner_game_profile;
+    if (prof->has_ab_idle_profile) out_cfg->afterburner_idle_profile = prof->afterburner_idle_profile;
+    if (prof->has_high_res_timer) out_cfg->enable_high_res_timer = prof->enable_high_res_timer;
+
+    for (i = 0; i < prof->extra_throttle_count; i++) {
+        list_add_unique(out_cfg->throttle_apps, &out_cfg->throttle_count, prof->extra_throttle[i]);
+    }
+}
+
+
+size_t gp_config_bundle_format_ini(const gp_config_bundle_t *b, char *out, size_t cap) {
+    size_t pos;
+    size_t i, j;
+    if (!b || !out || cap == 0) return 0;
+    pos = gp_config_format_ini(&b->base_cfg, out, cap);
+    for (i = 0; i < b->profile_count; i++) {
+        const gp_game_profile_t *p = &b->profiles[i];
+        char line[160];
+        if (p->game_name[0] == '\0') continue;
+        snprintf(line, sizeof(line), "\n[profile:%s]\n", p->game_name);
+        pos = append_fmt(out, cap, pos, line);
+        if (p->has_stutter_threshold_ms) {
+            snprintf(line, sizeof(line), "stutter_threshold_ms = %u\n", p->stutter_threshold_ms);
+            pos = append_fmt(out, cap, pos, line);
+        }
+        if (p->has_extreme_power_tweaks) {
+            snprintf(line, sizeof(line), "extreme_power_tweaks = %s\n", p->extreme_power_tweaks ? "true" : "false");
+            pos = append_fmt(out, cap, pos, line);
+        }
+        if (p->has_high_res_timer) {
+            snprintf(line, sizeof(line), "enable_high_res_timer = %s\n", p->enable_high_res_timer ? "true" : "false");
+            pos = append_fmt(out, cap, pos, line);
+        }
+        if (p->has_ab_game_profile) {
+            snprintf(line, sizeof(line), "afterburner_game_profile = %u\n", p->afterburner_game_profile);
+            pos = append_fmt(out, cap, pos, line);
+        }
+        if (p->has_ab_idle_profile) {
+            snprintf(line, sizeof(line), "afterburner_idle_profile = %u\n", p->afterburner_idle_profile);
+            pos = append_fmt(out, cap, pos, line);
+        }
+        for (j = 0; j < p->extra_throttle_count; j++) {
+            pos = append_fmt(out, cap, pos, p->extra_throttle[j]);
+            pos = append_fmt(out, cap, pos, "\n");
+        }
+    }
+    return pos;
+}
+
+bool gp_config_bundle_save_file(const gp_config_bundle_t *b, const char *path) {
+    char *buf;
+    char tmp_path[GP_MAX_PATH_UTF8];
+    size_t len;
+    FILE *fp;
+    bool ok;
+
+    if (!b || !path || path[0] == '\0') return false;
+    if (strlen(path) + 5 >= sizeof(tmp_path)) return false;
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
+
+    buf = (char *)malloc(65536);
+    if (!buf) return false;
+    len = gp_config_bundle_format_ini(b, buf, 65536);
     if (len == 0) {
         free(buf);
         return false;
@@ -1125,6 +1511,29 @@ void gp_ft_attribute_stutter(gp_frametime_stats_t *ft, const gp_gpu_sample_t *la
     }
 }
 
+void gp_ft_attribute_stutter_ex(gp_frametime_stats_t *ft, const gp_gpu_sample_t *last_gpu,
+                                uint32_t free_ram_mb, uint32_t page_fault_delta) {
+    if (!ft) return;
+    if (last_gpu && last_gpu->valid) {
+        if ((last_gpu->throttle_mask & (GP_THROTTLE_SW_THERMAL | GP_THROTTLE_HW_THERMAL |
+                                        GP_THROTTLE_HW_SLOWDOWN | GP_THROTTLE_HW_POWER_BRAKE)) != 0ULL) {
+            ft->stutter_gpu_thermal++;
+            return;
+        }
+        if ((last_gpu->throttle_mask & GP_THROTTLE_SW_POWER_CAP) != 0ULL) {
+            ft->stutter_gpu_power++;
+            return;
+        }
+    }
+    if (page_fault_delta >= 250u) {
+        ft->stutter_page_faults++;
+        return;
+    }
+    if (free_ram_mb > 0 && free_ram_mb < 1024u) {
+        ft->stutter_ram_low++;
+    }
+}
+
 static double hist_worst_tail_avg_ms(const gp_frametime_stats_t *ft, uint64_t tail_frames, double *out_threshold_ms) {
     uint64_t remaining = tail_frames;
     double weighted_ms = 0.0;
@@ -1215,11 +1624,56 @@ void gp_session_record_hog(gp_session_stats_t *ss, const char *proc_name,
     }
 }
 
+/* ==================== SESSION TIMELINE SAMPLER ==================== */
+void gp_session_record_timeline(gp_session_stats_t *ss, uint32_t elapsed_sec,
+                                uint32_t fps_x10, const gp_gpu_sample_t *gpu,
+                                uint32_t stutter_delta) {
+    gp_timeline_point_t pt;
+    if (!ss) return;
+
+    memset(&pt, 0, sizeof(pt));
+    pt.elapsed_sec = elapsed_sec;
+    pt.fps_x10 = fps_x10;
+    pt.stutters = stutter_delta;
+    if (gpu && gpu->valid) {
+        pt.gpu_core_mhz    = gpu->core_mhz;
+        pt.gpu_temp_c      = gpu->temp_c;
+        pt.gpu_power_w_x10 = (gpu->power_mw + 50u) / 100u;
+        if ((gpu->throttle_mask & GP_THROTTLE_SW_POWER_CAP) != 0ULL) pt.throttle_flags |= 1u;
+        if ((gpu->throttle_mask & (GP_THROTTLE_SW_THERMAL | GP_THROTTLE_HW_THERMAL |
+                                   GP_THROTTLE_HW_SLOWDOWN | GP_THROTTLE_HW_POWER_BRAKE)) != 0ULL) {
+            pt.throttle_flags |= 2u;
+        }
+    }
+
+    /* Automatic 2:1 compaction keeps memory O(1) even for multi-hour sessions
+       while preserving all stutter spike counts and throttle flags. */
+    if (ss->timeline_count >= GP_MAX_TIMELINE_PTS) {
+        size_t i;
+        size_t half = GP_MAX_TIMELINE_PTS / 2u;
+        for (i = 0; i < half; i++) {
+            const gp_timeline_point_t *a = &ss->timeline[i * 2u];
+            const gp_timeline_point_t *b = &ss->timeline[i * 2u + 1u];
+            gp_timeline_point_t m;
+            m.elapsed_sec     = b->elapsed_sec;
+            m.fps_x10         = (a->fps_x10 + b->fps_x10 + 1u) / 2u;
+            m.gpu_core_mhz    = (a->gpu_core_mhz + b->gpu_core_mhz + 1u) / 2u;
+            m.gpu_temp_c      = (a->gpu_temp_c >= b->gpu_temp_c) ? a->gpu_temp_c : b->gpu_temp_c;
+            m.gpu_power_w_x10 = (a->gpu_power_w_x10 + b->gpu_power_w_x10 + 1u) / 2u;
+            m.stutters        = a->stutters + b->stutters;
+            m.throttle_flags  = (uint8_t)(a->throttle_flags | b->throttle_flags);
+            ss->timeline[i]   = m;
+        }
+        ss->timeline_count = half;
+    }
+    ss->timeline[ss->timeline_count++] = pt;
+}
+
 /* ==================== CRASH-SAFE STATE SNAPSHOT ==================== */
 size_t gp_snapshot_format(const gp_state_snapshot_t *snap, char *out, size_t cap) {
     size_t pos = 0;
     size_t i;
-    char line[256];
+    char line[GP_MAX_PATH_UTF8 + 64];
 
     if (!snap || !out || cap == 0) return 0;
     out[0] = '\0';
@@ -1228,13 +1682,22 @@ size_t gp_snapshot_format(const gp_state_snapshot_t *snap, char *out, size_t cap
         snprintf(line, sizeof(line), "prev_power_guid=%s\n", snap->prev_power_guid);
         pos = append_fmt(out, cap, pos, line);
     }
+    if (snap->afterburner_idle_profile >= 1u && snap->afterburner_idle_profile <= 5u &&
+        snap->afterburner_path[0] != '\0') {
+        snprintf(line, sizeof(line), "afterburner_idle_profile=%u\n", snap->afterburner_idle_profile);
+        pos = append_fmt(out, cap, pos, line);
+        snprintf(line, sizeof(line), "afterburner_path=%s\n", snap->afterburner_path);
+        pos = append_fmt(out, cap, pos, line);
+    }
     for (i = 0; i < snap->throttled_count && i < GP_MAX_THROTTLED; i++) {
         const gp_throttled_entry_t *e = &snap->throttled[i];
         if (e->pid == 0 || e->name[0] == '\0') continue;
-        snprintf(line, sizeof(line), "pid=%u,%u,%u,%u,%u,%s\n",
+        snprintf(line, sizeof(line), "pid2=%u,%u,%u,%u,%u,%u,%u,%s\n",
                  e->pid, e->orig_priority, e->orig_mem_priority,
                  e->ecoqos_applied ? 1u : 0u,
                  e->cpu_sets_pinned ? 1u : 0u,
+                 e->io_prio_applied ? 1u : 0u,
+                 e->orig_io_priority,
                  e->name);
         pos = append_fmt(out, cap, pos, line);
     }
@@ -1243,14 +1706,13 @@ size_t gp_snapshot_format(const gp_state_snapshot_t *snap, char *out, size_t cap
 
 bool gp_snapshot_parse(gp_state_snapshot_t *snap, const char *text) {
     const char *p;
-    bool any = false;
 
     if (!snap || !text) return false;
     memset(snap, 0, sizeof(*snap));
 
     p = text;
     while (*p) {
-        char line[256];
+        char line[GP_MAX_PATH_UTF8 + 64];
         size_t len = 0;
         while (*p && *p != '\n' && *p != '\r') {
             if (len + 1 < sizeof(line)) line[len++] = *p;
@@ -1265,9 +1727,36 @@ bool gp_snapshot_parse(gp_state_snapshot_t *snap, const char *text) {
             const char *v = line + 16;
             if (gp_is_valid_guid_str(v)) {
                 copy_str_trunc(snap->prev_power_guid, sizeof(snap->prev_power_guid), v);
-                any = true;
+            }
+        } else if (strncmp(line, "afterburner_idle_profile=", 25) == 0) {
+            char *endp = NULL;
+            long v = strtol(line + 25, &endp, 10);
+            if (endp != line + 25 && *endp == '\0' && v >= 1 && v <= 5) {
+                snap->afterburner_idle_profile = (uint32_t)v;
+            }
+        } else if (strncmp(line, "afterburner_path=", 17) == 0 && line[17] != '\0') {
+            copy_str_trunc(snap->afterburner_path, sizeof(snap->afterburner_path), line + 17);
+        } else if (strncmp(line, "pid2=", 5) == 0 && snap->throttled_count < GP_MAX_THROTTLED) {
+            unsigned long pid_v = 0, prio_v = 0, mem_v = 0, eco_v = 0, cpu_v = 0, io_app = 0, orig_io = 0;
+            int consumed = 0;
+            if (sscanf(line + 5, "%lu,%lu,%lu,%lu,%lu,%lu,%lu,%n",
+                       &pid_v, &prio_v, &mem_v, &eco_v, &cpu_v, &io_app, &orig_io, &consumed) == 7 &&
+                consumed > 0 && pid_v > 0) {
+                const char *name = line + 5 + consumed;
+                if (name[0] != '\0') {
+                    gp_throttled_entry_t *e = &snap->throttled[snap->throttled_count++];
+                    e->pid               = (uint32_t)pid_v;
+                    e->orig_priority     = (uint32_t)prio_v;
+                    e->orig_mem_priority = (uint32_t)mem_v;
+                    e->ecoqos_applied    = (eco_v != 0);
+                    e->cpu_sets_pinned   = (cpu_v != 0);
+                    e->io_prio_applied   = (io_app != 0);
+                    e->orig_io_priority  = (uint32_t)orig_io;
+                    copy_str_trunc(e->name, sizeof(e->name), gp_basename(name));
+                    }
             }
         } else if (strncmp(line, "pid=", 4) == 0 && snap->throttled_count < GP_MAX_THROTTLED) {
+            /* Backward compatibility with v0.5.4..v0.5.7 state.ini */
             unsigned long pid_v = 0, prio_v = 0, mem_v = 0, eco_v = 0, cpu_v = 0;
             int consumed = 0;
             if (sscanf(line + 4, "%lu,%lu,%lu,%lu,%lu,%n",
@@ -1281,11 +1770,289 @@ bool gp_snapshot_parse(gp_state_snapshot_t *snap, const char *text) {
                     e->orig_mem_priority = (uint32_t)mem_v;
                     e->ecoqos_applied    = (eco_v != 0);
                     e->cpu_sets_pinned   = (cpu_v != 0);
+                    e->io_prio_applied   = false;
+                    e->orig_io_priority  = GP_IO_PRIO_NORMAL;
                     copy_str_trunc(e->name, sizeof(e->name), gp_basename(name));
-                    any = true;
+                    }
+            }
+        }
+    }
+    if (snap->afterburner_idle_profile > 0u && snap->afterburner_path[0] == '\0') {
+        snap->afterburner_idle_profile = 0u;
+    }
+    return gp_is_valid_guid_str(snap->prev_power_guid) ||
+           snap->throttled_count > 0 ||
+           (snap->afterburner_idle_profile >= 1u && snap->afterburner_idle_profile <= 5u &&
+            snap->afterburner_path[0] != '\0');
+}
+
+/* ==================== JSON REPORT PARSER & A/B COMPARE ==================== */
+static const char *find_json_key_in_range(const char *start, const char *end, const char *key) {
+    char pat[80];
+    const char *p;
+    size_t plen;
+    if (!start || !end || start >= end || !key) return NULL;
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    plen = strlen(pat);
+    for (p = start; p + plen < end; p++) {
+        if (memcmp(p, pat, plen) == 0) {
+            const char *q = p + plen;
+            while (q < end && isspace((unsigned char)*q)) q++;
+            if (q < end && *q == ':') {
+                q++;
+                while (q < end && isspace((unsigned char)*q)) q++;
+                return q;
+            }
+        }
+    }
+    return NULL;
+}
+
+static bool json_get_double(const char *start, const char *end, const char *key, double *out) {
+    const char *v = find_json_key_in_range(start, end, key);
+    char *ep = NULL;
+    double d;
+    if (!v || !out) return false;
+    d = strtod(v, &ep);
+    if (ep == v) return false;
+    *out = d;
+    return true;
+}
+
+static bool json_get_u64(const char *start, const char *end, const char *key, uint64_t *out) {
+    const char *v = find_json_key_in_range(start, end, key);
+    char *ep = NULL;
+    unsigned long long u;
+    if (!v || !out || *v == '-') return false;
+    u = strtoull(v, &ep, 10);
+    if (ep == v) return false;
+    *out = (uint64_t)u;
+    return true;
+}
+
+static bool json_get_str(const char *start, const char *end, const char *key, char *out, size_t cap) {
+    const char *v = find_json_key_in_range(start, end, key);
+    size_t j = 0;
+    if (!v || !out || cap == 0 || *v != '"') return false;
+    v++;
+    while (v < end && *v != '"' && j + 1 < cap) {
+        if (*v == '\\' && v + 1 < end) {
+            v++;
+            out[j++] = *v++;
+        } else {
+            out[j++] = *v++;
+        }
+    }
+    out[j] = '\0';
+    return true;
+}
+
+static bool find_json_object_span(const char *start, const char *end, const char *key,
+                                  const char **out_s, const char **out_e) {
+    const char *v = find_json_key_in_range(start, end, key);
+    const char *p;
+    int depth = 0;
+    bool in_str = false;
+    bool escaped = false;
+    if (!v || *v != '{') return false;
+    for (p = v; p < end; p++) {
+        if (in_str) {
+            if (escaped) escaped = false;
+            else if (*p == '\\') escaped = true;
+            else if (*p == '"') in_str = false;
+        } else {
+            if (*p == '"') in_str = true;
+            else if (*p == '{') depth++;
+            else if (*p == '}') {
+                depth--;
+                if (depth == 0) {
+                    *out_s = v;
+                    *out_e = p + 1;
+                    return true;
                 }
             }
         }
     }
-    return any;
+    return false;
+}
+
+bool gp_report_parse_json(const char *json_text, gp_report_summary_t *out) {
+    const char *end;
+    const char *ft_s = NULL, *ft_e = NULL;
+    const char *gpu_s = NULL, *gpu_e = NULL;
+    uint64_t u = 0;
+
+    if (!json_text || !out) return false;
+    memset(out, 0, sizeof(*out));
+    end = json_text + strlen(json_text);
+
+    if (!json_get_str(json_text, end, "game", out->game, sizeof(out->game))) {
+        return false;
+    }
+    json_get_u64(json_text, end, "duration_sec", &out->duration_sec);
+    if (json_get_u64(json_text, end, "ram_min_free_mb", &u)) out->ram_min_free_mb = (uint32_t)u;
+    json_get_str(json_text, end, "verdict", out->verdict, sizeof(out->verdict));
+
+    if (find_json_object_span(json_text, end, "frametime", &ft_s, &ft_e)) {
+        json_get_u64(ft_s, ft_e, "total_frames", &out->total_frames);
+        json_get_double(ft_s, ft_e, "avg_fps", &out->avg_fps);
+        json_get_double(ft_s, ft_e, "low_1_fps", &out->low_1_fps);
+        json_get_double(ft_s, ft_e, "low_01_fps", &out->low_01_fps);
+        json_get_double(ft_s, ft_e, "avg_ms", &out->avg_ms);
+        json_get_double(ft_s, ft_e, "p99_ms", &out->p99_ms);
+        if (json_get_u64(ft_s, ft_e, "stutter_spikes", &u)) out->stutter_spikes = (uint32_t)u;
+    }
+
+    if (find_json_object_span(json_text, end, "gpu", &gpu_s, &gpu_e)) {
+        json_get_str(gpu_s, gpu_e, "name", out->gpu_name, sizeof(out->gpu_name));
+        if (json_get_u64(gpu_s, gpu_e, "samples", &u)) out->gpu_samples = (uint32_t)u;
+        if (json_get_u64(gpu_s, gpu_e, "avg_temp_c", &u)) out->avg_temp_c = (uint32_t)u;
+        if (json_get_u64(gpu_s, gpu_e, "max_temp_c", &u)) out->max_temp_c = (uint32_t)u;
+        if (json_get_u64(gpu_s, gpu_e, "avg_core_mhz", &u)) out->avg_core_mhz = (uint32_t)u;
+        if (json_get_u64(gpu_s, gpu_e, "min_core_mhz", &u)) out->min_core_mhz = (uint32_t)u;
+        json_get_double(gpu_s, gpu_e, "avg_power_w", &out->avg_power_w);
+        json_get_double(gpu_s, gpu_e, "power_cap_pct", &out->power_cap_pct);
+        json_get_double(gpu_s, gpu_e, "thermal_pct", &out->thermal_pct);
+    }
+
+    out->valid = true;
+    return true;
+}
+
+typedef enum {
+    GP_CMP_HIGHER_BETTER = 0,
+    GP_CMP_LOWER_BETTER  = 1,
+    GP_CMP_NEUTRAL       = 2
+} gp_cmp_dir_t;
+
+static size_t append_cmp_row_f(char *out, size_t cap, size_t pos,
+                               const char *metric, double va, double vb, const char *unit, gp_cmp_dir_t dir) {
+    char line[192];
+    double diff = vb - va;
+    double pct = (va > 0.0001) ? ((diff * 100.0) / va) : 0.0;
+    const char *tag = "";
+    if (dir != GP_CMP_NEUTRAL && (diff > 0.05 || diff < -0.05)) {
+        bool better = (dir == GP_CMP_LOWER_BETTER) ? (diff < 0.0) : (diff > 0.0);
+        tag = better ? " [BETTER]" : " [WORSE]";
+    }
+    snprintf(line, sizeof(line), "  %-18s | %8.1f %-3s | %8.1f %-3s | %+8.1f (%+5.1f%%)%s\n",
+             metric, va, unit, vb, unit, diff, pct, tag);
+    return append_fmt(out, cap, pos, line);
+}
+
+size_t gp_report_format_compare(const gp_report_summary_t *a, const char *label_a,
+                                const gp_report_summary_t *b, const char *label_b,
+                                char *out, size_t cap) {
+    size_t pos = 0;
+    char hdr[512];
+    if (!a || !b || !out || cap == 0) return 0;
+    out[0] = '\0';
+
+    snprintf(hdr, sizeof(hdr),
+        "=== GamePulse v%s Session A/B Comparison ===\n"
+        "  Baseline (A) : %s (%s, %llu s)\n"
+        "  Target   (B) : %s (%s, %llu s)\n"
+        "  -------------------+--------------+--------------+------------------------\n"
+        "  %-18s | %-12s | %-12s | %s\n"
+        "  -------------------+--------------+--------------+------------------------\n",
+        GP_VERSION,
+        label_a ? gp_basename(label_a) : "A", a->game, (unsigned long long)a->duration_sec,
+        label_b ? gp_basename(label_b) : "B", b->game, (unsigned long long)b->duration_sec,
+        "Metric", "Baseline (A)", "Target (B)", "Delta (B - A)");
+    pos = append_fmt(out, cap, pos, hdr);
+
+    if (a->total_frames > 0 || b->total_frames > 0) {
+        pos = append_cmp_row_f(out, cap, pos, "Avg FPS",        a->avg_fps,    b->avg_fps,    "FPS", GP_CMP_HIGHER_BETTER);
+        pos = append_cmp_row_f(out, cap, pos, "1% Low FPS",     a->low_1_fps,  b->low_1_fps,  "FPS", GP_CMP_HIGHER_BETTER);
+        pos = append_cmp_row_f(out, cap, pos, "0.1% Low FPS",   a->low_01_fps, b->low_01_fps, "FPS", GP_CMP_HIGHER_BETTER);
+        pos = append_cmp_row_f(out, cap, pos, "P99 Frametime",  a->p99_ms,     b->p99_ms,     "ms",  GP_CMP_LOWER_BETTER);
+        pos = append_cmp_row_f(out, cap, pos, "Stutter Spikes", (double)a->stutter_spikes, (double)b->stutter_spikes, "", GP_CMP_LOWER_BETTER);
+    }
+    if (a->gpu_samples > 0 || b->gpu_samples > 0) {
+        pos = append_cmp_row_f(out, cap, pos, "GPU Active Clock", (double)a->avg_core_mhz, (double)b->avg_core_mhz, "MHz", GP_CMP_HIGHER_BETTER);
+        pos = append_cmp_row_f(out, cap, pos, "GPU Peak Temp",    (double)a->max_temp_c,   (double)b->max_temp_c,   "C",   GP_CMP_LOWER_BETTER);
+        pos = append_cmp_row_f(out, cap, pos, "GPU Avg Power",    a->avg_power_w,          b->avg_power_w,          "W",   GP_CMP_NEUTRAL);
+        pos = append_cmp_row_f(out, cap, pos, "GPU PowerCap",     a->power_cap_pct,        b->power_cap_pct,        "%",   GP_CMP_LOWER_BETTER);
+    }
+    pos = append_cmp_row_f(out, cap, pos, "Min Free RAM", (double)a->ram_min_free_mb, (double)b->ram_min_free_mb, "MB", GP_CMP_HIGHER_BETTER);
+    pos = append_fmt(out, cap, pos, "  -------------------+--------------+--------------+------------------------\n");
+    return pos;
+}
+
+/* ==================== WINDOWS TASK SCHEDULER XML GENERATOR ==================== */
+static void xml_escape_str(const char *src, char *dst, size_t cap) {
+    size_t j = 0;
+    if (!dst || cap == 0) return;
+    if (!src) { dst[0] = '\0'; return; }
+    for (; *src && j + 1 < cap; src++) {
+        const char *rep = NULL;
+        switch (*src) {
+        case '&':  rep = "&amp;";  break;
+        case '<':  rep = "&lt;";   break;
+        case '>':  rep = "&gt;";   break;
+        case '"':  rep = "&quot;"; break;
+        case '\'': rep = "&apos;"; break;
+        default: break;
+        }
+        if (rep) {
+            size_t rlen = strlen(rep);
+            if (j + rlen >= cap) break;
+            memcpy(dst + j, rep, rlen);
+            j += rlen;
+        } else {
+            dst[j++] = *src;
+        }
+    }
+    dst[j] = '\0';
+}
+
+size_t gp_format_autostart_xml(const char *exe_path, const char *work_dir,
+                               bool highest_privileges, char *out, size_t cap) {
+    char esc_exe[GP_MAX_PATH_UTF8 * 2];
+    char esc_dir[GP_MAX_PATH_UTF8 * 2];
+    int n;
+
+    if (!exe_path || exe_path[0] == '\0' || !out || cap == 0) return 0;
+    xml_escape_str(exe_path, esc_exe, sizeof(esc_exe));
+    xml_escape_str((work_dir && work_dir[0]) ? work_dir : "", esc_dir, sizeof(esc_dir));
+
+    n = snprintf(out, cap,
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n"
+        "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n"
+        "  <RegistrationInfo>\n"
+        "    <Description>GamePulse Native Event-Driven Gaming Scheduler (System Tray)</Description>\n"
+        "  </RegistrationInfo>\n"
+        "  <Triggers>\n"
+        "    <LogonTrigger>\n"
+        "      <Enabled>true</Enabled>\n"
+        "    </LogonTrigger>\n"
+        "  </Triggers>\n"
+        "  <Principals>\n"
+        "    <Principal id=\"Author\">\n"
+        "      <LogonType>InteractiveToken</LogonType>\n"
+        "      <RunLevel>%s</RunLevel>\n"
+        "    </Principal>\n"
+        "  </Principals>\n"
+        "  <Settings>\n"
+        "    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n"
+        "    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n"
+        "    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n"
+        "    <AllowHardTerminate>true</AllowHardTerminate>\n"
+        "    <StartWhenAvailable>true</StartWhenAvailable>\n"
+        "    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n"
+        "    <Priority>7</Priority>\n"
+        "  </Settings>\n"
+        "  <Actions Context=\"Author\">\n"
+        "    <Exec>\n"
+        "      <Command>&quot;%s&quot;</Command>\n"
+        "      <Arguments>--tray</Arguments>\n"
+        "      <WorkingDirectory>%s</WorkingDirectory>\n"
+        "    </Exec>\n"
+        "  </Actions>\n"
+        "</Task>\n",
+        highest_privileges ? "HighestAvailable" : "LeastPrivilege",
+        esc_exe,
+        esc_dir);
+    if (n < 0) { out[0] = '\0'; return 0; }
+    return ((size_t)n >= cap) ? (cap - 1) : (size_t)n;
 }

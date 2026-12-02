@@ -1,7 +1,9 @@
 #define _CRT_SECURE_NO_WARNINGS
 #include "../src/core.h"
+#include "../src/report_html.h"
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static void test_guardrails(void) {
@@ -100,7 +102,7 @@ static void test_state_machine(void) {
     assert(st.active_game_count == 2);
 
     assert(gp_state_on_proc_start(&st, &cfg, 300, 9999, "msedge.exe") == GP_ACT_THROTTLE_PID);
-    assert(gp_state_record_throttled(&st, 300, 0x20, GP_MEM_PRIO_NORMAL, true, true, "msedge.exe"));
+    assert(gp_state_record_throttled(&st, 300, 0x20, GP_MEM_PRIO_NORMAL, GP_IO_PRIO_NORMAL, true, true, true, "msedge.exe"));
     assert(gp_state_is_throttled(&st, 300));
     assert(gp_state_on_proc_start(&st, &cfg, 300, 9999, "msedge.exe") == GP_ACT_NONE);
     assert(gp_state_on_proc_start(&st, &cfg, 301, 9999, "MSIAfterburner.exe") == GP_ACT_NONE);
@@ -189,8 +191,8 @@ static void test_json_and_remove(void) {
     char json[2048];
 
     gp_state_init(&st);
-    assert(gp_state_record_throttled(&st, 1001, 0x20, GP_MEM_PRIO_NORMAL, true, true, "chrome.exe"));
-    assert(gp_state_record_throttled(&st, 1002, 0x20, GP_MEM_PRIO_BELOW_NORMAL, false, false, "Discord.exe"));
+    assert(gp_state_record_throttled(&st, 1001, 0x20, GP_MEM_PRIO_NORMAL, GP_IO_PRIO_NORMAL, true, true, true, "chrome.exe"));
+    assert(gp_state_record_throttled(&st, 1002, 0x20, GP_MEM_PRIO_BELOW_NORMAL, GP_IO_PRIO_LOW, false, false, true, "Discord.exe"));
     assert(gp_state_remove_throttled(&st, 1001));
     assert(!gp_state_is_throttled(&st, 1001));
     assert(gp_state_is_throttled(&st, 1002));
@@ -377,7 +379,7 @@ static void test_crash_snapshot_roundtrip(void) {
     n = gp_snapshot_format(&a, buf, sizeof(buf));
     assert(n > 0);
     assert(strstr(buf, "prev_power_guid=381b4222-f694-41f0-9685-ff5bb260df2e") != NULL);
-    assert(strstr(buf, "pid=4242,32,5,1,1,chrome.exe") != NULL);
+    assert(strstr(buf, "pid2=4242,32,5,1,1,0,0,chrome.exe") != NULL);
 
     assert(gp_snapshot_parse(&b, buf));
     assert(strcmp(b.prev_power_guid, a.prev_power_guid) == 0);
@@ -425,6 +427,238 @@ static void test_hotreload_game_pruning_and_per_pid_qpc(void) {
     assert(!st.boost_active && st.active_game_count == 0);
 }
 
+
+static void test_v060_snapshot_v2_and_legacy(void) {
+    gp_state_snapshot_t a, b;
+    char buf[4096];
+    size_t n;
+
+    memset(&a, 0, sizeof(a));
+    strcpy(a.prev_power_guid, "381b4222-f694-41f0-9685-ff5bb260df2e");
+    a.afterburner_idle_profile = 1u;
+    strcpy(a.afterburner_path, "C:\\Program Files (x86)\\MSI Afterburner\\MSIAfterburner.exe");
+    a.throttled[0].pid = 4242;
+    a.throttled[0].orig_priority = 0x20;
+    a.throttled[0].orig_mem_priority = GP_MEM_PRIO_NORMAL;
+    a.throttled[0].orig_io_priority = GP_IO_PRIO_NORMAL;
+    a.throttled[0].ecoqos_applied = true;
+    a.throttled[0].cpu_sets_pinned = true;
+    a.throttled[0].io_prio_applied = true;
+    strcpy(a.throttled[0].name, "7zFM.exe");
+    a.throttled_count = 1;
+
+    n = gp_snapshot_format(&a, buf, sizeof(buf));
+    assert(n > 0);
+    assert(strstr(buf, "pid2=4242,32,5,1,1,1,2,7zFM.exe") != NULL);
+    assert(strstr(buf, "afterburner_idle_profile=1") != NULL);
+
+    assert(gp_snapshot_parse(&b, buf));
+    assert(b.afterburner_idle_profile == 1u);
+    assert(strstr(b.afterburner_path, "MSIAfterburner.exe") != NULL);
+    assert(b.throttled_count == 1);
+    assert(b.throttled[0].io_prio_applied && b.throttled[0].orig_io_priority == GP_IO_PRIO_NORMAL);
+    assert(strcmp(b.throttled[0].name, "7zFM.exe") == 0);
+
+    /* Afterburner-only snapshot (switch_power_plan=false, 0 PIDs) must parse as valid */
+    assert(gp_snapshot_parse(&b, "afterburner_idle_profile=2\nafterburner_path=C:\\AB\\MSIAfterburner.exe\n"));
+    assert(b.afterburner_idle_profile == 2u && b.throttled_count == 0);
+    /* Broken Afterburner snapshot without path must be rejected */
+    assert(!gp_snapshot_parse(&b, "afterburner_idle_profile=2\n"));
+
+    /* Backward compatibility with v0.5.4..v0.5.7 legacy pid= format */
+    assert(gp_snapshot_parse(&b, "prev_power_guid=381b4222-f694-41f0-9685-ff5bb260df2e\npid=777,32,5,1,0,chrome.exe\n"));
+    assert(b.throttled_count == 1);
+    assert(b.throttled[0].pid == 777 && !b.throttled[0].io_prio_applied);
+    assert(strcmp(b.throttled[0].name, "chrome.exe") == 0);
+}
+
+static void test_timeline_compaction_and_html_svg(void) {
+    gp_session_stats_t ss;
+    gp_gpu_sample_t g;
+    char *html = (char *)malloc(131072);
+    size_t n;
+    uint32_t t;
+    uint32_t total_stutters = 0;
+
+    assert(html != NULL);
+    gp_session_reset(&ss, "cs2<script>.exe", 1000, 9000);
+    ss.end_ms = 1001000; /* 1000 seconds */
+
+    for (t = 0; t < 200; t++) gp_ft_record_ms(&ss.ft, 4.8, 25u);
+    gp_ft_record_ms(&ss.ft, 36.0, 25u);
+    gp_session_record_hog(&ss, "bad<hog>.exe", 12.4, true);
+
+    /* Feed 900 points (> GP_MAX_TIMELINE_PTS=360) to trigger multiple 2:1 compactions */
+    memset(&g, 0, sizeof(g));
+    g.valid = true; g.temp_c = 71; g.core_mhz = 1920; g.power_mw = 95000; g.power_limit_mw = 120000;
+    for (t = 1; t <= 900; t++) {
+        uint32_t st = (t == 100 || t == 500 || t == 850) ? 1u : 0u;
+        g.throttle_mask = (t == 500) ? GP_THROTTLE_SW_POWER_CAP : 0ULL;
+        gp_session_record_sample(&ss, &g, 7500, 3);
+        gp_session_record_timeline(&ss, t, 2080u, &g, st);
+    }
+    assert(ss.timeline_count <= GP_MAX_TIMELINE_PTS);
+    assert(ss.timeline_count >= GP_MAX_TIMELINE_PTS / 2);
+    for (t = 0; t < (uint32_t)ss.timeline_count; t++) total_stutters += ss.timeline[t].stutters;
+    assert(total_stutters == 3u); /* Zero stutter spikes lost across compactions! */
+
+    n = gp_session_format_html(&ss, "RTX <4060> & \"Ti\"", html, 131072);
+    assert(n > 1000);
+    assert(strstr(html, "<!DOCTYPE html>") != NULL);
+    assert(strstr(html, "<svg viewBox=") != NULL);
+    assert(strstr(html, "<polyline") != NULL);
+    /* Verify strict HTML escaping (XSS-safe) */
+    assert(strstr(html, "<script>") == NULL);
+    assert(strstr(html, "cs2&lt;script&gt;.exe") != NULL);
+    assert(strstr(html, "RTX &lt;4060&gt; &amp; &quot;Ti&quot;") != NULL);
+    assert(strstr(html, "bad&lt;hog&gt;.exe") != NULL);
+    free(html);
+}
+
+static void test_json_compare_engine(void) {
+    gp_session_stats_t sa, sb;
+    gp_gpu_sample_t g;
+    char ja[4096], jb[4096], cmp[4096];
+    gp_report_summary_t ra, rb;
+    int i;
+
+    gp_session_reset(&sa, "cs2.exe", 0, 8000);
+    sa.end_ms = 600000;
+    for (i = 0; i < 480; i++) gp_ft_record_ms(&sa.ft, 6.0, 25u);
+    for (i = 0; i < 20; i++) gp_ft_record_ms(&sa.ft, 35.0, 25u);
+    memset(&g, 0, sizeof(g));
+    g.valid = true; g.temp_c = 78; g.core_mhz = 1800; g.gpu_util_pct = 95;
+    g.power_mw = 115000; g.power_limit_mw = 120000; g.throttle_mask = GP_THROTTLE_SW_POWER_CAP;
+    gp_session_record_sample(&sa, &g, 5000, 4);
+    assert(gp_session_format_json(&sa, "RTX 4060", ja, sizeof(ja)) > 0);
+
+    gp_session_reset(&sb, "cs2.exe", 0, 8000);
+    sb.end_ms = 600000;
+    for (i = 0; i < 498; i++) gp_ft_record_ms(&sb.ft, 5.0, 25u);
+    for (i = 0; i < 2; i++) gp_ft_record_ms(&sb.ft, 26.0, 25u);
+    g.temp_c = 70; g.core_mhz = 1950; g.power_mw = 95000; g.throttle_mask = 0;
+    gp_session_record_sample(&sb, &g, 6200, 4);
+    assert(gp_session_format_json(&sb, "RTX 4060", jb, sizeof(jb)) > 0);
+
+    assert(gp_report_parse_json(ja, &ra));
+    assert(gp_report_parse_json(jb, &rb));
+    assert(strcmp(ra.game, "cs2.exe") == 0);
+    assert(strcmp(rb.gpu_name, "RTX 4060") == 0);
+    assert(rb.avg_fps > ra.avg_fps);
+    assert(rb.low_1_fps > ra.low_1_fps);
+    assert(rb.stutter_spikes < ra.stutter_spikes);
+
+    assert(gp_report_format_compare(&ra, "before.json", &rb, "after.json", cmp, sizeof(cmp)) > 0);
+    assert(strstr(cmp, "1% Low FPS") != NULL);
+    assert(strstr(cmp, "[BETTER]") != NULL);
+    /* Lower GPU power from undervolting must be neutral (never labeled [WORSE]) */
+    assert(strstr(cmp, "[WORSE]") == NULL);
+    /* Escaped trailing backslash inside GPU string must not break object span parser */
+    assert(gp_session_format_json(&sb, "RTX 4060\\", jb, sizeof(jb)) > 0);
+    assert(gp_report_parse_json(jb, &rb) && rb.gpu_samples == 1 && rb.avg_core_mhz == 1950);
+}
+
+static void test_autostart_xml_and_v060_config(void) {
+    char xml[4096];
+    gp_config_t a, b;
+    char ini[8192];
+
+    assert(gp_format_autostart_xml("C:\\Apps\\A&B\\gamepulse.exe", "C:\\Apps\\A&B", true, xml, sizeof(xml)) > 0);
+    assert(strstr(xml, "encoding=\"UTF-16\"") != NULL);
+    assert(strstr(xml, "<RunLevel>HighestAvailable</RunLevel>") != NULL);
+    assert(strstr(xml, "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>") != NULL);
+    assert(strstr(xml, "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>") != NULL);
+    assert(strstr(xml, "<Command>&quot;C:\\Apps\\A&amp;B\\gamepulse.exe&quot;</Command>") != NULL);
+
+    gp_config_init_defaults(&a);
+    a.enable_io_priority = true;
+    a.throttle_io_priority = GP_IO_PRIO_LOW;
+    a.only_boost_power_on_ac = false;
+    a.save_html_reports = true;
+    a.afterburner_game_profile = 2u;
+    a.afterburner_idle_profile = 1u;
+    assert(gp_config_format_ini(&a, ini, sizeof(ini)) > 0);
+
+    gp_config_init_defaults(&b);
+    assert(gp_config_parse_text(&b, ini));
+    assert(b.enable_io_priority == true);
+    assert(b.throttle_io_priority == GP_IO_PRIO_LOW);
+    assert(b.only_boost_power_on_ac == false);
+    assert(b.save_html_reports == true);
+    assert(b.afterburner_game_profile == 2u);
+    assert(b.afterburner_idle_profile == 1u);
+}
+
+
+static void test_v070_profiles_and_page_faults(void) {
+    gp_config_bundle_t b;
+    gp_config_t resolved;
+    gp_frametime_stats_t ft;
+    gp_gpu_sample_t g;
+    const char *ini =
+        "[general]\n"
+        "stutter_threshold_ms = 25\n"
+        "extreme_power_tweaks = false\n"
+        "enable_high_res_timer = false\n"
+        "afterburner_game_profile = 1\n"
+        "[games]\n"
+        "cs2.exe\n"
+        "Cyberpunk2077.exe\n"
+        "[profile:cs2.exe]\n"
+        "stutter_threshold_ms = 12\n"
+        "enable_high_res_timer = true\n"
+        "afterburner_game_profile = 2\n"
+        "7zFM.exe\n";
+
+    gp_config_bundle_init(&b);
+    assert(gp_config_bundle_parse_text(&b, ini));
+
+    gp_config_resolve_for_game(&b, "cs2.exe", &resolved);
+    assert(resolved.stutter_threshold_ms == 12u);
+    assert(resolved.enable_high_res_timer == true);
+    assert(resolved.afterburner_game_profile == 2u);
+    assert(gp_is_throttle_target(&resolved, "7zFM.exe"));
+
+    gp_config_resolve_for_game(&b, "Cyberpunk2077.exe", &resolved);
+    assert(resolved.stutter_threshold_ms == 25u);
+    assert(resolved.enable_high_res_timer == false);
+    assert(resolved.afterburner_game_profile == 1u);
+    assert(!gp_is_throttle_target(&resolved, "7zFM.exe"));
+    {
+        char bini[8192];
+        gp_config_bundle_t b2;
+        assert(gp_config_bundle_format_ini(&b, bini, sizeof(bini)) > 0);
+        assert(strstr(bini, "[profile:cs2.exe]") != NULL);
+        gp_config_bundle_init(&b2);
+        assert(gp_config_bundle_parse_text(&b2, bini));
+        gp_config_resolve_for_game(&b2, "cs2.exe", &resolved);
+        assert(resolved.stutter_threshold_ms == 12u && resolved.enable_high_res_timer == true);
+        assert(gp_is_throttle_target(&resolved, "7zFM.exe"));
+    }
+
+    gp_ft_reset(&ft);
+    memset(&g, 0, sizeof(g));
+    g.valid = true;
+    gp_ft_attribute_stutter_ex(&ft, &g, 8192u, 600u);
+    assert(ft.stutter_page_faults == 1u);
+    {
+        gp_session_stats_t ss;
+        char jbuf[4096];
+        char *hbuf = (char *)malloc(65536);
+        assert(hbuf != NULL);
+        gp_session_reset(&ss, "cs2.exe", 0, 8192);
+        ss.end_ms = 60000;
+        gp_ft_record_ms(&ss.ft, 5.0, 25u);
+        gp_ft_record_ms(&ss.ft, 40.0, 25u);
+        gp_ft_attribute_stutter_ex(&ss.ft, &g, 8192u, 600u);
+        assert(gp_session_format_json(&ss, "RTX", jbuf, sizeof(jbuf)) > 0);
+        assert(strstr(jbuf, "\"page_faults\": 1") != NULL);
+        assert(gp_session_format_html(&ss, "RTX", hbuf, 65536) > 0);
+        assert(strstr(hbuf, "PF 1") != NULL);
+        free(hbuf);
+    }
+}
+
 int main(void) {
     test_guardrails();
     test_ini_parser();
@@ -437,6 +671,11 @@ int main(void) {
     test_frametime_and_hogs();
     test_crash_snapshot_roundtrip();
     test_hotreload_game_pruning_and_per_pid_qpc();
+    test_v060_snapshot_v2_and_legacy();
+    test_timeline_compaction_and_html_svg();
+    test_json_compare_engine();
+    test_autostart_xml_and_v060_config();
+    test_v070_profiles_and_page_faults();
     printf("[PASS] All GamePulse v%s core & telemetry unit tests passed.\n", GP_VERSION);
     return 0;
 }

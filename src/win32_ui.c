@@ -23,8 +23,12 @@
 #define IDC_CHK_CPUSETS     2008
 #define IDC_CHK_FRAMETIME   2009
 #define IDC_CHK_HOGS        2012
+#define IDC_CHK_IOPRIO      2013
+#define IDC_CHK_AC_ONLY     2014
+#define IDC_CHK_HTML        2015
 #define IDC_CMB_CPUPRIO     2010
 #define IDC_CMB_MEMPRIO     2011
+#define IDC_CMB_IOPRIO      2016
 #define IDC_EDT_GAMES       2020
 #define IDC_EDT_THROTTLE    2021
 #define IDC_EDT_PROTECT     2022
@@ -170,7 +174,7 @@ static void load_cfg_into_ui(HWND hwnd, const gp_config_t *cfg) {
     int mem_idx = 0;
 
     CheckDlgButton(hwnd, IDC_CHK_ECOQOS,    cfg->enable_ecoqos ? BST_CHECKED : BST_UNCHECKED);
-    CheckDlgButton(hwnd, IDC_CHK_MEMPRIO,   cfg->enable_mem_priority ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(hwnd, IDC_CHK_MEMPRIO,   (cfg->enable_mem_priority && cfg->throttle_mem_priority != GP_MEM_PRIO_KEEP) ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(hwnd, IDC_CHK_POWER,     cfg->switch_power_plan ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(hwnd, IDC_CHK_EXTREME,   cfg->extreme_power_tweaks ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(hwnd, IDC_CHK_NVML,      cfg->enable_gpu_telemetry ? BST_CHECKED : BST_UNCHECKED);
@@ -179,6 +183,11 @@ static void load_cfg_into_ui(HWND hwnd, const gp_config_t *cfg) {
     CheckDlgButton(hwnd, IDC_CHK_CPUSETS,   cfg->enable_cpu_sets ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(hwnd, IDC_CHK_FRAMETIME, cfg->enable_frametime_etw ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(hwnd, IDC_CHK_HOGS,      cfg->enable_hog_detector ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(hwnd, IDC_CHK_IOPRIO,    (cfg->enable_io_priority && cfg->throttle_io_priority <= GP_IO_PRIO_LOW) ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(hwnd, IDC_CHK_AC_ONLY,   cfg->only_boost_power_on_ac ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(hwnd, IDC_CHK_HTML,      cfg->save_html_reports ? BST_CHECKED : BST_UNCHECKED);
+    SendDlgItemMessageW(hwnd, IDC_CMB_IOPRIO, CB_SETCURSEL,
+                        (WPARAM)((cfg->throttle_io_priority == GP_IO_PRIO_LOW) ? 1 : 0), 0);
 
     if (cfg->throttle_priority == GP_PRIO_KEEP) cpu_idx = 0;
     else if (cfg->throttle_priority == GP_PRIO_IDLE) cpu_idx = 2;
@@ -209,7 +218,12 @@ static void collect_ui_into_cfg(HWND hwnd, const gp_config_t *base, gp_config_t 
     out->hot_reload_config    = (IsDlgButtonChecked(hwnd, IDC_CHK_HOTRELOAD) == BST_CHECKED);
     out->enable_cpu_sets      = (IsDlgButtonChecked(hwnd, IDC_CHK_CPUSETS) == BST_CHECKED);
     out->enable_frametime_etw = (IsDlgButtonChecked(hwnd, IDC_CHK_FRAMETIME) == BST_CHECKED);
-    out->enable_hog_detector  = (IsDlgButtonChecked(hwnd, IDC_CHK_HOGS) == BST_CHECKED);
+    out->enable_hog_detector    = (IsDlgButtonChecked(hwnd, IDC_CHK_HOGS) == BST_CHECKED);
+    out->enable_io_priority     = (IsDlgButtonChecked(hwnd, IDC_CHK_IOPRIO) == BST_CHECKED);
+    out->only_boost_power_on_ac = (IsDlgButtonChecked(hwnd, IDC_CHK_AC_ONLY) == BST_CHECKED);
+    out->save_html_reports      = (IsDlgButtonChecked(hwnd, IDC_CHK_HTML) == BST_CHECKED);
+    out->throttle_io_priority   = (SendDlgItemMessageW(hwnd, IDC_CMB_IOPRIO, CB_GETCURSEL, 0, 0) == 1)
+                                      ? GP_IO_PRIO_LOW : GP_IO_PRIO_VERY_LOW;
 
     cpu_sel = SendDlgItemMessageW(hwnd, IDC_CMB_CPUPRIO, CB_GETCURSEL, 0, 0);
     if (cpu_sel == 0) out->throttle_priority = GP_PRIO_KEEP;
@@ -248,19 +262,23 @@ static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         st = (ui_state_t *)cs->lpCreateParams;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)st);
 
-        make_ctrl(hwnd, st, L"BUTTON", L"Runtime Optimization, Topology & Telemetry",
-                  BS_GROUPBOX, 0, 12, 10, 560, 184, 0);
+        make_ctrl(hwnd, st, L"BUTTON", L"Runtime Optimization, I/O Scheduling & Telemetry",
+                  BS_GROUPBOX, 0, 12, 10, 560, 232, 0);
 
         make_ctrl(hwnd, st, L"BUTTON", L"Enable EcoQoS (Efficiency Mode)",
                   BS_AUTOCHECKBOX | WS_TABSTOP, 0, 26, 30, 250, 22, IDC_CHK_ECOQOS);
         make_ctrl(hwnd, st, L"BUTTON", L"Lower Background Memory Priority",
                   BS_AUTOCHECKBOX | WS_TABSTOP, 0, 26, 54, 250, 22, IDC_CHK_MEMPRIO);
+        make_ctrl(hwnd, st, L"BUTTON", L"Lower Background Disk I/O Priority",
+                  BS_AUTOCHECKBOX | WS_TABSTOP, 0, 26, 78, 250, 22, IDC_CHK_IOPRIO);
         make_ctrl(hwnd, st, L"BUTTON", L"Pin BG to E-Core / 2nd CCD (CPU Sets)",
-                  BS_AUTOCHECKBOX | WS_TABSTOP, 0, 26, 78, 265, 22, IDC_CHK_CPUSETS);
+                  BS_AUTOCHECKBOX | WS_TABSTOP, 0, 26, 102, 265, 22, IDC_CHK_CPUSETS);
         make_ctrl(hwnd, st, L"BUTTON", L"Auto Switch Power Plan",
-                  BS_AUTOCHECKBOX | WS_TABSTOP, 0, 26, 102, 230, 22, IDC_CHK_POWER);
+                  BS_AUTOCHECKBOX | WS_TABSTOP, 0, 26, 126, 230, 22, IDC_CHK_POWER);
+        make_ctrl(hwnd, st, L"BUTTON", L"AC-Only Power Switch (Battery Guard)",
+                  BS_AUTOCHECKBOX | WS_TABSTOP, 0, 26, 150, 265, 22, IDC_CHK_AC_ONLY);
         make_ctrl(hwnd, st, L"BUTTON", L"Extreme AC Tweaks (No Core Park / ASPM)",
-                  BS_AUTOCHECKBOX | WS_TABSTOP, 0, 26, 126, 272, 22, IDC_CHK_EXTREME);
+                  BS_AUTOCHECKBOX | WS_TABSTOP, 0, 26, 174, 272, 22, IDC_CHK_EXTREME);
 
         make_ctrl(hwnd, st, L"BUTTON", L"Read-Only NVML GPU Telemetry",
                   BS_AUTOCHECKBOX | WS_TABSTOP, 0, 310, 30, 250, 22, IDC_CHK_NVML);
@@ -270,48 +288,56 @@ static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                   BS_AUTOCHECKBOX | WS_TABSTOP, 0, 310, 78, 250, 22, IDC_CHK_HOGS);
         make_ctrl(hwnd, st, L"BUTTON", L"Save Post-Match JSON Reports",
                   BS_AUTOCHECKBOX | WS_TABSTOP, 0, 310, 102, 250, 22, IDC_CHK_REPORTS);
+        make_ctrl(hwnd, st, L"BUTTON", L"Save Offline HTML + SVG Charts",
+                  BS_AUTOCHECKBOX | WS_TABSTOP, 0, 310, 126, 250, 22, IDC_CHK_HTML);
         make_ctrl(hwnd, st, L"BUTTON", L"Auto Hot-Reload gamepulse.ini",
-                  BS_AUTOCHECKBOX | WS_TABSTOP, 0, 310, 126, 250, 22, IDC_CHK_HOTRELOAD);
+                  BS_AUTOCHECKBOX | WS_TABSTOP, 0, 310, 150, 250, 22, IDC_CHK_HOTRELOAD);
 
-        make_ctrl(hwnd, st, L"STATIC", L"CPU Priority:", 0, 0, 26, 158, 82, 20, 0);
+        make_ctrl(hwnd, st, L"STATIC", L"I/O Priority:", 0, 0, 310, 178, 86, 20, 0);
         cmb = make_ctrl(hwnd, st, L"COMBOBOX", L"",
-                        CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 110, 154, 145, 120, IDC_CMB_CPUPRIO);
+                        CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 398, 174, 158, 90, IDC_CMB_IOPRIO);
+        SendMessageW(cmb, CB_ADDSTRING, 0, (LPARAM)L"Very Low (0 - Best)");
+        SendMessageW(cmb, CB_ADDSTRING, 0, (LPARAM)L"Low (1)");
+
+        make_ctrl(hwnd, st, L"STATIC", L"CPU Priority:", 0, 0, 26, 206, 82, 20, 0);
+        cmb = make_ctrl(hwnd, st, L"COMBOBOX", L"",
+                        CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 110, 202, 145, 120, IDC_CMB_CPUPRIO);
         SendMessageW(cmb, CB_ADDSTRING, 0, (LPARAM)L"Keep Unchanged");
         SendMessageW(cmb, CB_ADDSTRING, 0, (LPARAM)L"Below Normal (Safe)");
         SendMessageW(cmb, CB_ADDSTRING, 0, (LPARAM)L"Idle (Aggressive)");
 
-        make_ctrl(hwnd, st, L"STATIC", L"Mem Priority:", 0, 0, 310, 158, 86, 20, 0);
+        make_ctrl(hwnd, st, L"STATIC", L"Mem Priority:", 0, 0, 310, 206, 86, 20, 0);
         cmb = make_ctrl(hwnd, st, L"COMBOBOX", L"",
-                        CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 398, 154, 158, 120, IDC_CMB_MEMPRIO);
+                        CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 398, 202, 158, 120, IDC_CMB_MEMPRIO);
         SendMessageW(cmb, CB_ADDSTRING, 0, (LPARAM)L"Very Low (1 - Best)");
         SendMessageW(cmb, CB_ADDSTRING, 0, (LPARAM)L"Low (2)");
         SendMessageW(cmb, CB_ADDSTRING, 0, (LPARAM)L"Below Normal (4)");
 
-        make_ctrl(hwnd, st, L"STATIC", L"Watched Games (1 .exe / line):", 0, 0, 14, 204, 180, 18, 0);
+        make_ctrl(hwnd, st, L"STATIC", L"Watched Games (1 .exe / line):", 0, 0, 14, 252, 180, 18, 0);
         make_ctrl(hwnd, st, L"EDIT", L"",
                   ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL | WS_TABSTOP,
-                  WS_EX_CLIENTEDGE, 14, 224, 180, 196, IDC_EDT_GAMES);
+                  WS_EX_CLIENTEDGE, 14, 272, 180, 188, IDC_EDT_GAMES);
 
-        make_ctrl(hwnd, st, L"STATIC", L"Throttle Targets (EcoQoS/Mem/Core):", 0, 0, 202, 204, 185, 18, 0);
+        make_ctrl(hwnd, st, L"STATIC", L"Throttle Targets (Eco/Mem/IO/Core):", 0, 0, 202, 252, 185, 18, 0);
         make_ctrl(hwnd, st, L"EDIT", L"",
                   ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL | WS_TABSTOP,
-                  WS_EX_CLIENTEDGE, 202, 224, 180, 196, IDC_EDT_THROTTLE);
+                  WS_EX_CLIENTEDGE, 202, 272, 180, 188, IDC_EDT_THROTTLE);
 
-        make_ctrl(hwnd, st, L"STATIC", L"User Whitelist (Never Touched):", 0, 0, 390, 204, 182, 18, 0);
+        make_ctrl(hwnd, st, L"STATIC", L"User Whitelist (Never Touched):", 0, 0, 390, 252, 182, 18, 0);
         make_ctrl(hwnd, st, L"EDIT", L"",
                   ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL | WS_TABSTOP,
-                  WS_EX_CLIENTEDGE, 390, 224, 182, 196, IDC_EDT_PROTECT);
+                  WS_EX_CLIENTEDGE, 390, 272, 182, 188, IDC_EDT_PROTECT);
 
         make_ctrl(hwnd, st, L"STATIC",
                   L"Hard-Protected Always: NVIDIA Drivers, MSI Afterburner / RTSS, Steam, Anti-Cheat, Network/DNS.",
-                  0, 0, 14, 428, 558, 18, 0);
+                  0, 0, 14, 468, 558, 18, 0);
 
         make_ctrl(hwnd, st, L"BUTTON", L"Reset Defaults", BS_PUSHBUTTON | WS_TABSTOP,
-                  0, 14, 454, 118, 28, IDC_BTN_RESET);
+                  0, 14, 494, 118, 28, IDC_BTN_RESET);
         make_ctrl(hwnd, st, L"BUTTON", L"Save && Apply", BS_DEFPUSHBUTTON | WS_TABSTOP,
-                  0, 360, 454, 112, 28, IDC_BTN_SAVE);
+                  0, 360, 494, 112, 28, IDC_BTN_SAVE);
         make_ctrl(hwnd, st, L"BUTTON", L"Close", BS_PUSHBUTTON | WS_TABSTOP,
-                  0, 482, 454, 90, 28, IDC_BTN_CLOSE);
+                  0, 482, 494, 90, 28, IDC_BTN_CLOSE);
 
         load_cfg_into_ui(hwnd, &st->base_cfg);
         return 0;
@@ -411,7 +437,7 @@ static HWND create_settings_window(const gp_ui_callbacks_t *cbs, bool standalone
 
     rc.left = 0; rc.top = 0;
     rc.right = sx(586, st->dpi);
-    rc.bottom = sx(496, st->dpi);
+    rc.bottom = sx(536, st->dpi);
     AdjustWindowRectEx(&rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE, 0);
     w = rc.right - rc.left;
     h = rc.bottom - rc.top;
