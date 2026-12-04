@@ -5,9 +5,9 @@ if %errorlevel% equ 0 (
     echo [Build] Compiling resources and binary with MSVC...
     rc /nologo /I res /fo gamepulse.res res\gamepulse.rc
     if errorlevel 1 exit /b 1
-    cl /nologo /utf-8 /W4 /WX /O2 /std:c11 /DUNICODE /D_UNICODE /D_CRT_SECURE_NO_WARNINGS src\core.c src\report_html.c src\nvml_diag.c src\win32_gdiplus.c src\win32_sys.c src\win32_ui.c src\win32_tray.c src\main.c gamepulse.res /Fe:gamepulse.exe advapi32.lib powrprof.lib user32.lib gdi32.lib shell32.lib comdlg32.lib comctl32.lib
+    cl /nologo /utf-8 /W4 /WX /O2 /std:c11 /DUNICODE /D_UNICODE src\core.c src\report_html.c src\nvml_diag.c src\win32_gdiplus.c src\win32_sys.c src\win32_ui.c src\win32_tray.c src\main.c gamepulse.res /Fe:gamepulse.exe advapi32.lib powrprof.lib user32.lib gdi32.lib shell32.lib comdlg32.lib comctl32.lib
     if errorlevel 1 exit /b 1
-    cl /nologo /utf-8 /W4 /WX /O2 /std:c11 /DUNICODE /D_UNICODE /D_CRT_SECURE_NO_WARNINGS src\core.c src\report_html.c tests\test_core.c /Fe:test_core.exe
+    cl /nologo /utf-8 /W4 /WX /O2 /std:c11 /DUNICODE /D_UNICODE src\core.c src\report_html.c tests\test_core.c /Fe:test_core.exe
     if errorlevel 1 exit /b 1
     test_core.exe
     exit /b %errorlevel%
