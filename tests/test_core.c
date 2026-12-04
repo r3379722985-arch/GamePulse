@@ -1,3 +1,4 @@
+#define _CRT_SECURE_NO_WARNINGS
 #include "../src/core.h"
 #include "../src/report_html.h"
 #include <assert.h>
