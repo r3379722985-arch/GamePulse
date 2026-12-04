@@ -1,4 +1,7 @@
 #define _CRT_SECURE_NO_WARNINGS
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
@@ -26,6 +29,9 @@ typedef nvmlReturn_t (*pfn_nvmlDeviceGetEnforcedPowerLimit)(nvmlDevice_t, unsign
 typedef nvmlReturn_t (*pfn_nvmlDeviceGetUtilizationRates)(nvmlDevice_t, gp_nvml_util_t *);
 typedef nvmlReturn_t (*pfn_nvmlDeviceGetCurrentClocksThrottleReasons)(nvmlDevice_t, unsigned long long *);
 
+static INIT_ONCE        g_nvml_lock_once = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION g_nvml_lock;
+
 static HMODULE g_nvml_dll = NULL;
 static nvmlDevice_t g_nvml_dev = NULL;
 static bool g_nvml_ready = false;
@@ -41,6 +47,21 @@ static pfn_nvmlDeviceGetPowerUsage                  fn_get_power = NULL;
 static pfn_nvmlDeviceGetEnforcedPowerLimit          fn_get_plimit = NULL;
 static pfn_nvmlDeviceGetUtilizationRates            fn_get_util = NULL;
 static pfn_nvmlDeviceGetCurrentClocksThrottleReasons fn_get_throttle = NULL;
+
+static BOOL CALLBACK init_nvml_lock_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    InitializeCriticalSection(&g_nvml_lock);
+    return TRUE;
+}
+
+static void nvml_lock(void) {
+    InitOnceExecuteOnce(&g_nvml_lock_once, init_nvml_lock_cb, NULL, NULL);
+    EnterCriticalSection(&g_nvml_lock);
+}
+
+static void nvml_unlock(void) {
+    LeaveCriticalSection(&g_nvml_lock);
+}
 
 static void load_sym(HMODULE dll, const char *name, void *dst, size_t sz) {
     FARPROC sym = GetProcAddress(dll, name);
@@ -64,52 +85,7 @@ static HMODULE load_nvml_library(void) {
     return h;
 }
 
-bool gp_nvml_init(void) {
-    if (g_nvml_ready) return true;
-
-    g_nvml_dll = load_nvml_library();
-    if (!g_nvml_dll) return false;
-
-    load_sym(g_nvml_dll, "nvmlInit_v2", &fn_init, sizeof(fn_init));
-    load_sym(g_nvml_dll, "nvmlShutdown", &fn_shutdown, sizeof(fn_shutdown));
-    load_sym(g_nvml_dll, "nvmlDeviceGetHandleByIndex_v2", &fn_get_handle, sizeof(fn_get_handle));
-    load_sym(g_nvml_dll, "nvmlDeviceGetName", &fn_get_name, sizeof(fn_get_name));
-    load_sym(g_nvml_dll, "nvmlDeviceGetTemperature", &fn_get_temp, sizeof(fn_get_temp));
-    load_sym(g_nvml_dll, "nvmlDeviceGetClockInfo", &fn_get_clock, sizeof(fn_get_clock));
-    load_sym(g_nvml_dll, "nvmlDeviceGetPowerUsage", &fn_get_power, sizeof(fn_get_power));
-    load_sym(g_nvml_dll, "nvmlDeviceGetEnforcedPowerLimit", &fn_get_plimit, sizeof(fn_get_plimit));
-    load_sym(g_nvml_dll, "nvmlDeviceGetUtilizationRates", &fn_get_util, sizeof(fn_get_util));
-    load_sym(g_nvml_dll, "nvmlDeviceGetCurrentClocksThrottleReasons", &fn_get_throttle, sizeof(fn_get_throttle));
-
-    if (!fn_init || !fn_shutdown || !fn_get_handle) {
-        gp_nvml_shutdown();
-        return false;
-    }
-
-    if (fn_init() != 0) {
-        gp_nvml_shutdown();
-        return false;
-    }
-
-    if (fn_get_handle(0, &g_nvml_dev) != 0 || !g_nvml_dev) {
-        fn_shutdown();
-        gp_nvml_shutdown();
-        return false;
-    }
-
-    if (fn_get_name) {
-        if (fn_get_name(g_nvml_dev, g_gpu_name, (unsigned int)sizeof(g_gpu_name)) != 0) {
-            snprintf(g_gpu_name, sizeof(g_gpu_name), "NVIDIA GPU");
-        }
-    } else {
-        snprintf(g_gpu_name, sizeof(g_gpu_name), "NVIDIA GPU");
-    }
-
-    g_nvml_ready = true;
-    return true;
-}
-
-void gp_nvml_shutdown(void) {
+static void nvml_shutdown_locked(void) {
     if (g_nvml_ready && fn_shutdown) {
         fn_shutdown();
     }
@@ -125,14 +101,86 @@ void gp_nvml_shutdown(void) {
     }
 }
 
+bool gp_nvml_init(void) {
+    nvml_lock();
+    if (g_nvml_ready) {
+        nvml_unlock();
+        return true;
+    }
+
+    g_nvml_dll = load_nvml_library();
+    if (!g_nvml_dll) {
+        nvml_unlock();
+        return false;
+    }
+
+    load_sym(g_nvml_dll, "nvmlInit_v2", &fn_init, sizeof(fn_init));
+    load_sym(g_nvml_dll, "nvmlShutdown", &fn_shutdown, sizeof(fn_shutdown));
+    load_sym(g_nvml_dll, "nvmlDeviceGetHandleByIndex_v2", &fn_get_handle, sizeof(fn_get_handle));
+    load_sym(g_nvml_dll, "nvmlDeviceGetName", &fn_get_name, sizeof(fn_get_name));
+    load_sym(g_nvml_dll, "nvmlDeviceGetTemperature", &fn_get_temp, sizeof(fn_get_temp));
+    load_sym(g_nvml_dll, "nvmlDeviceGetClockInfo", &fn_get_clock, sizeof(fn_get_clock));
+    load_sym(g_nvml_dll, "nvmlDeviceGetPowerUsage", &fn_get_power, sizeof(fn_get_power));
+    load_sym(g_nvml_dll, "nvmlDeviceGetEnforcedPowerLimit", &fn_get_plimit, sizeof(fn_get_plimit));
+    load_sym(g_nvml_dll, "nvmlDeviceGetUtilizationRates", &fn_get_util, sizeof(fn_get_util));
+    load_sym(g_nvml_dll, "nvmlDeviceGetCurrentClocksThrottleReasons", &fn_get_throttle, sizeof(fn_get_throttle));
+
+    if (!fn_init || !fn_shutdown || !fn_get_handle) {
+        nvml_shutdown_locked();
+        nvml_unlock();
+        return false;
+    }
+
+    if (fn_init() != 0) {
+        nvml_shutdown_locked();
+        nvml_unlock();
+        return false;
+    }
+
+    if (fn_get_handle(0, &g_nvml_dev) != 0 || !g_nvml_dev) {
+        fn_shutdown();
+        nvml_shutdown_locked();
+        nvml_unlock();
+        return false;
+    }
+
+    if (fn_get_name) {
+        if (fn_get_name(g_nvml_dev, g_gpu_name, (unsigned int)sizeof(g_gpu_name)) != 0) {
+            snprintf(g_gpu_name, sizeof(g_gpu_name), "NVIDIA GPU");
+        }
+    } else {
+        snprintf(g_gpu_name, sizeof(g_gpu_name), "NVIDIA GPU");
+    }
+
+    g_nvml_ready = true;
+    nvml_unlock();
+    return true;
+}
+
+void gp_nvml_shutdown(void) {
+    nvml_lock();
+    nvml_shutdown_locked();
+    nvml_unlock();
+}
+
 bool gp_nvml_is_available(void) {
-    return g_nvml_ready;
+    bool r;
+    nvml_lock();
+    r = g_nvml_ready;
+    nvml_unlock();
+    return r;
 }
 
 bool gp_nvml_get_gpu_name(char *out_name, size_t out_cap) {
-    if (!g_nvml_ready || !out_name || out_cap == 0) return false;
-    snprintf(out_name, out_cap, "%s", g_gpu_name);
-    return true;
+    bool ok = false;
+    if (!out_name || out_cap == 0) return false;
+    nvml_lock();
+    if (g_nvml_ready) {
+        snprintf(out_name, out_cap, "%s", g_gpu_name);
+        ok = true;
+    }
+    nvml_unlock();
+    return ok;
 }
 
 bool gp_nvml_sample(gp_gpu_sample_t *out_sample) {
@@ -141,8 +189,14 @@ bool gp_nvml_sample(gp_gpu_sample_t *out_sample) {
     gp_nvml_util_t util;
     bool got_core_metric = false;
 
-    if (!g_nvml_ready || !g_nvml_dev || !out_sample) return false;
+    if (!out_sample) return false;
     memset(out_sample, 0, sizeof(*out_sample));
+
+    nvml_lock();
+    if (!g_nvml_ready || !g_nvml_dev) {
+        nvml_unlock();
+        return false;
+    }
 
     if (fn_get_temp && fn_get_temp(g_nvml_dev, 0, &val) == 0 && val > 0) {
         out_sample->temp_c = (uint32_t)val;
@@ -155,10 +209,11 @@ bool gp_nvml_sample(gp_gpu_sample_t *out_sample) {
     if (fn_get_clock && fn_get_clock(g_nvml_dev, 2, &val) == 0) {
         out_sample->mem_mhz = (uint32_t)val;
     }
-    if (fn_get_power && fn_get_power(g_nvml_dev, &val) == 0) {
+    /* Filter out bogus sentinel readings on mobile GPUs without power telemetry (e.g. MX350 5001 W) */
+    if (fn_get_power && fn_get_power(g_nvml_dev, &val) == 0 && val <= 1000000u) {
         out_sample->power_mw = (uint32_t)val;
     }
-    if (fn_get_plimit && fn_get_plimit(g_nvml_dev, &val) == 0) {
+    if (fn_get_plimit && fn_get_plimit(g_nvml_dev, &val) == 0 && val > 0u && val <= 1000000u) {
         out_sample->power_limit_mw = (uint32_t)val;
     }
     memset(&util, 0, sizeof(util));
@@ -172,5 +227,6 @@ bool gp_nvml_sample(gp_gpu_sample_t *out_sample) {
 
     /* Guard against Optimus D3cold sleep or driver TDR returning all zeros */
     out_sample->valid = got_core_metric;
+    nvml_unlock();
     return got_core_metric;
 }

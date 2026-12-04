@@ -327,16 +327,35 @@ size_t gp_session_format_html(const gp_session_stats_t *ss, const char *gpu_name
         pos = buf_append(out, cap, pos, tmp);
     }
     if (ss->gpu_samples > 0) {
-        snprintf(tmp, sizeof(tmp),
-            "<div class=\"kpi\"><div class=\"lbl\">GPU Active Clock</div><div class=\"val\">%u MHz</div>"
-            "<div class=\"hint\">Min %u / Max %u MHz</div></div>"
-            "<div class=\"kpi\"><div class=\"lbl\">GPU Temp / Power</div><div class=\"val\">%u&deg;C / %.1fW</div>"
-            "<div class=\"hint\">Peak %u&deg;C &middot; Peak %.1fW (Lim %.1fW)</div></div>"
-            "<div class=\"kpi\"><div class=\"lbl\">GPU PowerCap / Thm</div><div class=\"val\">%.1f%% / %.1f%%</div>"
-            "<div class=\"hint\">HW Slowdown %u hits</div></div>",
-            avg_clk, ss->min_core_mhz, ss->max_core_mhz,
-            avg_temp, avg_w, ss->max_temp_c, max_w, lim_w,
-            pwr_pct, thm_pct, ss->hw_slowdown_hits);
+        if (avg_clk > 0u) {
+            snprintf(tmp, sizeof(tmp),
+                "<div class=\"kpi\"><div class=\"lbl\">GPU Active Clock</div><div class=\"val\">%u MHz</div>"
+                "<div class=\"hint\">Min %u / Max %u MHz</div></div>",
+                avg_clk, ss->min_core_mhz, ss->max_core_mhz);
+        } else {
+            snprintf(tmp, sizeof(tmp),
+                "<div class=\"kpi\"><div class=\"lbl\">GPU Active Clock</div><div class=\"val\">Idle</div>"
+                "<div class=\"hint\">No active clock samples</div></div>");
+        }
+        pos = buf_append(out, cap, pos, tmp);
+
+        if (ss->max_power_mw > 0u || ss->power_limit_mw > 0u) {
+            snprintf(tmp, sizeof(tmp),
+                "<div class=\"kpi\"><div class=\"lbl\">GPU Temp / Power</div><div class=\"val\">%u&deg;C / %.1fW</div>"
+                "<div class=\"hint\">Peak %u&deg;C &middot; Peak %.1fW (Lim %.1fW)</div></div>"
+                "<div class=\"kpi\"><div class=\"lbl\">GPU PowerCap / Thm</div><div class=\"val\">%.1f%% / %.1f%%</div>"
+                "<div class=\"hint\">HW Slowdown %u hits</div></div>",
+                avg_temp, avg_w, ss->max_temp_c, max_w, lim_w,
+                pwr_pct, thm_pct, ss->hw_slowdown_hits);
+        } else {
+            snprintf(tmp, sizeof(tmp),
+                "<div class=\"kpi\"><div class=\"lbl\">GPU Temp</div><div class=\"val\">%u&deg;C</div>"
+                "<div class=\"hint\">Peak %u&deg;C &middot; Power sensor N/A</div></div>"
+                "<div class=\"kpi\"><div class=\"lbl\">GPU PowerCap / Thm</div><div class=\"val\">%.1f%% / %.1f%%</div>"
+                "<div class=\"hint\">HW Slowdown %u hits</div></div>",
+                avg_temp, ss->max_temp_c,
+                pwr_pct, thm_pct, ss->hw_slowdown_hits);
+        }
         pos = buf_append(out, cap, pos, tmp);
     }
     snprintf(tmp, sizeof(tmp),

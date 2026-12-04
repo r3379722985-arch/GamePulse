@@ -1,4 +1,3 @@
-#define _CRT_SECURE_NO_WARNINGS
 #include "../src/core.h"
 #include "../src/report_html.h"
 #include <assert.h>
@@ -659,6 +658,295 @@ static void test_v070_profiles_and_page_faults(void) {
     }
 }
 
+static void test_dxgi_swapchain_filtering(void) {
+    gp_game_entry_t ge;
+    double dt = 0.0;
+    const uint64_t freq = 10000000ULL; /* 10 MHz QPC (1 ms = 10000 ticks) */
+
+    memset(&ge, 0, sizeof(ge));
+    /* First frame adopts primary swapchain 0x1000 without producing dt */
+    assert(!gp_game_accept_present(&ge, 0x1000ULL, 100000ULL, freq, &dt));
+    assert(ge.primary_swapchain == 0x1000ULL);
+
+    /* Secondary/overlay swapchain 0x2000 1ms later must be ignored (no fake 1000 FPS) */
+    assert(!gp_game_accept_present(&ge, 0x2000ULL, 110000ULL, freq, &dt));
+    assert(ge.primary_swapchain == 0x1000ULL);
+
+    /* Real next frame on primary swapchain 0x1000 (5.0 ms later) */
+    assert(gp_game_accept_present(&ge, 0x1000ULL, 150000ULL, freq, &dt));
+    assert(dt > 4.9 && dt < 5.1);
+
+    /* Primary goes silent > 1.2s (resolution change / swapchain recreate -> 0x3000) */
+    assert(!gp_game_accept_present(&ge, 0x3000ULL, 150000ULL + 12000000ULL, freq, &dt));
+    assert(ge.primary_swapchain == 0x3000ULL);
+
+    /* Next frame on new primary swapchain 0x3000 (8.0 ms later) works seamlessly */
+    assert(gp_game_accept_present(&ge, 0x3000ULL, 150000ULL + 12080000ULL, freq, &dt));
+    assert(dt > 7.9 && dt < 8.1);
+}
+
+static void test_v110_log_ring_and_theme_and_steam(void) {
+    /* 1. Ring buffer ordering & wrap-around */
+    gp_log_ring_t ring;
+    gp_log_entry_t out[8];
+    size_t n;
+    int i;
+
+    gp_log_init(&ring);
+    for (i = 1; i <= 215; i++) {
+        char msg[64];
+        snprintf(msg, sizeof(msg), "event-%d", i);
+        gp_log_push(&ring, (uint8_t)(i % 3), "21:30:00", msg);
+    }
+    assert(ring.count == GP_LOG_MAX_ENTRIES);
+    n = gp_log_copy_recent(&ring, out, 4);
+    assert(n == 4);
+    assert(strcmp(out[0].text, "event-215") == 0);
+    assert(strcmp(out[1].text, "event-214") == 0);
+    assert(strcmp(out[3].text, "event-212") == 0);
+    gp_log_clear(&ring);
+    assert(gp_log_copy_recent(&ring, out, 4) == 0);
+
+    /* 2. ui_theme INI round-trip */
+    {
+        gp_config_t a, b;
+        char ini[8192];
+        gp_config_init_defaults(&a);
+        assert(a.ui_theme == GP_THEME_AUTO);
+        a.ui_theme = GP_THEME_DARK;
+        assert(gp_config_format_ini(&a, ini, sizeof(ini)) > 0);
+        assert(strstr(ini, "ui_theme = dark") != NULL);
+        gp_config_init_defaults(&b);
+        assert(gp_config_parse_text(&b, ini));
+        assert(b.ui_theme == GP_THEME_DARK);
+    }
+
+    /* 3. Per-game profile upsert & remove */
+    {
+        gp_config_bundle_t bun;
+        gp_game_profile_t p;
+        gp_config_t res;
+        gp_config_bundle_init(&bun);
+        memset(&p, 0, sizeof(p));
+        snprintf(p.game_name, sizeof(p.game_name), "cs2");
+        p.has_stutter_threshold_ms = true;
+        p.stutter_threshold_ms = 14u;
+        p.has_high_res_timer = true;
+        p.enable_high_res_timer = true;
+        p.has_ab_game_profile = true;
+        p.afterburner_game_profile = 3u;
+        assert(gp_config_bundle_upsert_profile(&bun, &p));
+        gp_config_resolve_for_game(&bun, "cs2.exe", &res);
+        assert(res.stutter_threshold_ms == 14u && res.enable_high_res_timer && res.afterburner_game_profile == 3u);
+        assert(gp_config_bundle_remove_profile(&bun, "CS2.EXE"));
+        gp_config_resolve_for_game(&bun, "cs2.exe", &res);
+        assert(res.stutter_threshold_ms == 25u && !res.enable_high_res_timer);
+    }
+
+    /* 4. Steam libraryfolders.vdf & appmanifest_*.acf pure-C parsers */
+    {
+        const char *vdf =
+            "\"libraryfolders\"\n{\n"
+            "  \"0\" {\n    \"path\"  \"C:\\\\Program Files (x86)\\\\Steam\"\n  }\n"
+            "  \"1\" {\n    \"path\"  \"D:\\\\SteamLibrary\"\n  }\n"
+            "  \"2\" {\n    \"path\"  \"D:\\\\SteamLibrary\"\n  }\n"
+            "}\n";
+        char paths[4][GP_MAX_PATH_UTF8];
+        size_t cnt = gp_parse_steam_library_paths(vdf, paths, 4);
+        assert(cnt == 2);
+        assert(strcmp(paths[0], "C:\\Program Files (x86)\\Steam") == 0);
+        assert(strcmp(paths[1], "D:\\SteamLibrary") == 0);
+    }
+    {
+        const char *acf =
+            "\"AppState\"\n{\n"
+            "  \"appid\" \"730\"\n"
+            "  \"name\" \"Counter-Strike 2\"\n"
+            "  \"installdir\" \"Counter-Strike Global Offensive\"\n"
+            "}\n";
+        char gname[128], idir[128];
+        uint32_t appid = 0;
+        assert(gp_parse_steam_acf_meta(acf, gname, sizeof(gname), idir, sizeof(idir), &appid));
+        assert(appid == 730u);
+        assert(strcmp(gname, "Counter-Strike 2") == 0);
+        assert(strcmp(idir, "Counter-Strike Global Offensive") == 0);
+    }
+
+    /* 5. Non-game helper exe filter */
+    assert(gp_is_non_game_helper_exe("UnityCrashHandler64.exe"));
+    assert(gp_is_non_game_helper_exe("VC_redist.x64.exe"));
+    assert(gp_is_non_game_helper_exe("unins000.exe"));
+    assert(gp_is_non_game_helper_exe("EasyAntiCheat_EOS_Setup.exe"));
+    assert(!gp_is_non_game_helper_exe("cs2.exe"));
+    assert(!gp_is_non_game_helper_exe("Cyberpunk2077.exe"));
+    assert(!gp_is_non_game_helper_exe("ELDENRING.exe"));
+
+    /* 6. v1.1.1 regressions: Steam non-game tools, UE CEF helpers, forward-slash VDF paths */
+    assert(gp_is_non_game_helper_exe("UnrealCEFSubProcess.exe"));
+    assert(gp_is_non_game_helper_exe("wallpaper64.exe"));
+    assert(gp_is_non_game_helper_exe("LosslessScaling.exe"));
+    assert(gp_is_non_game_helper_exe("QtWebEngineProcess.exe"));
+    assert(gp_is_steam_non_game_appid(228980u));  /* Steamworks Redist */
+    assert(gp_is_steam_non_game_appid(431960u));  /* Wallpaper Engine */
+    assert(gp_is_steam_non_game_appid(993090u));  /* Lossless Scaling */
+    assert(!gp_is_steam_non_game_appid(730u));    /* CS2 */
+    {
+        const char *vdf_slash =
+            "\"libraryfolders\"\n{\n"
+            "  \"0\" { \"path\" \"D:/Games/SteamLibrary/\" }\n"
+            "  \"1\" { \"path\" \"D:\\\\Games\\\\SteamLibrary\" }\n"
+            "}\n";
+        char paths[4][GP_MAX_PATH_UTF8];
+        size_t cnt = gp_parse_steam_library_paths(vdf_slash, paths, 4);
+        assert(cnt == 1);
+        assert(strcmp(paths[0], "D:\\Games\\SteamLibrary") == 0);
+    }
+
+    /* 7. v1.1.2 regressions: orig_captured default & multi-game primary failover */
+    {
+        gp_config_t c;
+        gp_state_t st;
+        gp_config_init_defaults(&c);
+        gp_state_init(&st);
+        assert(gp_state_on_proc_start(&st, &c, 100, 9999, "cs2.exe") == GP_ACT_ENTER_BOOST);
+        assert(gp_state_on_proc_start(&st, &c, 200, 9999, "r5apex.exe") == GP_ACT_NONE);
+        assert(gp_state_record_throttled(&st, 300, 0x20, GP_MEM_PRIO_NORMAL, GP_IO_PRIO_NORMAL, true, false, false, "chrome.exe"));
+        assert(st.throttled[0].orig_captured == true);
+        /* Primary cs2.exe exits -> r5apex.exe becomes active_games[0] while boost remains active */
+        assert(gp_state_on_proc_stop(&st, 100) == GP_ACT_NONE);
+        assert(st.boost_active && st.active_game_count == 1);
+        assert(strcmp(st.active_games[0].name, "r5apex.exe") == 0);
+        assert(gp_state_on_proc_stop(&st, 200) == GP_ACT_EXIT_BOOST);
+        assert(!st.boost_active);
+    }
+
+    /* 8. v1.1.4 regressions: non-elevating CPU priority rank, empty afterburner_path round-trip, PF verdict */
+    {
+        /* IDLE (0x40) must NEVER be elevated to BELOW_NORMAL */
+        assert(!gp_win32_prio_should_lower(0x00000040u, GP_PRIO_BELOW_NORMAL));
+        assert(!gp_win32_prio_should_lower(0x00000040u, GP_PRIO_IDLE));
+        assert(!gp_win32_prio_should_lower(0x00004000u, GP_PRIO_BELOW_NORMAL));
+        assert(gp_win32_prio_should_lower(0x00004000u, GP_PRIO_IDLE));
+        assert(gp_win32_prio_should_lower(0x00000020u, GP_PRIO_BELOW_NORMAL));
+        assert(gp_win32_prio_should_lower(0x00000020u, GP_PRIO_IDLE));
+        assert(!gp_win32_prio_should_lower(0x00000020u, GP_PRIO_KEEP));
+        assert(!gp_win32_prio_should_lower(0u, GP_PRIO_IDLE));
+    }
+    {
+        gp_config_t a, b;
+        char ini[8192];
+        gp_config_init_defaults(&a);
+        a.afterburner_path[0] = '\0';
+        assert(gp_config_format_ini(&a, ini, sizeof(ini)) > 0);
+        assert(strstr(ini, "afterburner_path = \n") != NULL);
+        gp_config_init_defaults(&b);
+        assert(b.afterburner_path[0] != '\0');
+        assert(gp_config_parse_text(&b, ini));
+        assert(b.afterburner_path[0] == '\0');
+    }
+    {
+        gp_session_stats_t ss;
+        gp_session_reset(&ss, "cs2.exe", 0, 8192);
+        ss.ft.stutter_page_faults = 4u;
+        assert(strstr(gp_session_verdict(&ss), "page-fault") != NULL);
+    }
+
+    /* 9. v1.1.5 regressions: focus-lifted crash snapshot filtering & 0 MHz mobile GPU idle guard */
+    {
+        gp_state_t st;
+        gp_state_snapshot_t snap;
+        char buf[2048];
+        gp_state_init(&st);
+        /* PID 1001: actively throttled -> MUST appear in state.ini */
+        assert(gp_state_record_throttled(&st, 1001u, 0x20u, GP_MEM_PRIO_NORMAL, GP_IO_PRIO_NORMAL,
+                                         true, false, false, "chrome.exe"));
+        /* PID 1002: focus-lifted (user Alt-Tabbed to notepad) -> MUST NOT appear in state.ini */
+        assert(gp_state_record_throttled(&st, 1002u, 0x20u, GP_MEM_PRIO_NORMAL, GP_IO_PRIO_NORMAL,
+                                         true, false, false, "notepad.exe"));
+        st.throttled[1].focus_lifted = true;
+        /* PID 1003: spawned while focused, never throttled -> MUST NOT appear in state.ini */
+        assert(gp_state_record_throttled(&st, 1003u, 0u, GP_MEM_PRIO_KEEP, GP_IO_PRIO_NORMAL,
+                                         false, false, false, "notepad.exe"));
+        st.throttled[2].focus_lifted = true;
+        st.throttled[2].orig_captured = false;
+
+        gp_state_build_snapshot(&st, "381b4222-f694-41f0-9685-ff5bb260df2e", 0u, "", &snap);
+        assert(snap.throttled_count == 1u);
+        assert(snap.throttled[0].pid == 1001u);
+        assert(gp_snapshot_format(&snap, buf, sizeof(buf)) > 0);
+        assert(strstr(buf, "chrome.exe") != NULL);
+        assert(strstr(buf, "notepad.exe") == NULL);
+
+        /* If ALL processes are focus-lifted and no power/AB state is pending, snapshot is empty */
+        st.throttled[0].focus_lifted = true;
+        gp_state_build_snapshot(&st, "", 0u, "", &snap);
+        assert(snap.throttled_count == 0u);
+        assert(gp_snapshot_format(&snap, buf, sizeof(buf)) == 0u);
+    }
+    {
+        gp_session_stats_t ss;
+        gp_gpu_sample_t g;
+        gp_session_reset(&ss, "cs2.exe", 0, 8192);
+        memset(&g, 0, sizeof(g));
+        /* MX350 idle sample: util=17%, core_mhz=0 -> must NOT dilute active_gpu_samples */
+        g.valid = true; g.temp_c = 50u; g.core_mhz = 0u; g.gpu_util_pct = 17u;
+        g.throttle_mask = GP_THROTTLE_GPU_IDLE;
+        gp_session_record_sample(&ss, &g, 7000u, 1u);
+        assert(ss.gpu_samples == 1u && ss.active_gpu_samples == 0u);
+        /* Active gameplay sample */
+        g.core_mhz = 1600u; g.gpu_util_pct = 90u; g.throttle_mask = 0ULL;
+        gp_session_record_sample(&ss, &g, 6800u, 1u);
+        assert(ss.active_gpu_samples == 1u && ss.min_core_mhz == 1600u);
+    }
+
+    /* 10. v1.1.6 regressions: empty afterburner_path snapshot guard + no-power/idle HTML KPI rendering */
+    {
+        gp_state_t st;
+        gp_state_snapshot_t snap;
+        char buf[1024];
+        gp_state_init(&st);
+
+        /* Non-zero profile with empty afterburner_path must NOT emit afterburner fields */
+        gp_state_build_snapshot(&st, "", 2u, "", &snap);
+        assert(snap.afterburner_idle_profile == 0u);
+        assert(snap.afterburner_path[0] == '\0');
+        assert(gp_snapshot_format(&snap, buf, sizeof(buf)) == 0u);
+
+        /* Valid profile + path MUST emit afterburner fields */
+        gp_state_build_snapshot(&st, "", 2u, "C:\\AB\\MSIAfterburner.exe", &snap);
+        assert(snap.afterburner_idle_profile == 2u);
+        assert(gp_snapshot_format(&snap, buf, sizeof(buf)) > 0u);
+        assert(strstr(buf, "afterburner_idle_profile=2") != NULL);
+        assert(strstr(buf, "afterburner_path=C:\\AB\\MSIAfterburner.exe") != NULL);
+    }
+    {
+        gp_session_stats_t ss;
+        gp_gpu_sample_t g;
+        char *html = (char *)malloc(65536u);
+        assert(html != NULL);
+
+        /* No power sensor + idle 0 MHz GPU */
+        gp_session_reset(&ss, "cs2.exe", 0, 8192);
+        ss.end_ms = 30000;
+        memset(&g, 0, sizeof(g));
+        g.valid = true; g.temp_c = 48u; g.core_mhz = 0u; g.gpu_util_pct = 10u;
+        g.throttle_mask = GP_THROTTLE_GPU_IDLE;
+        gp_session_record_sample(&ss, &g, 7500u, 0u);
+        assert(gp_session_format_html(&ss, "MX350", html, 65536u) > 0u);
+        assert(strstr(html, "Power sensor N/A") != NULL);
+        assert(strstr(html, ">Idle<") != NULL);
+
+        /* Active clock + power sensor present */
+        g.core_mhz = 1750u; g.power_mw = 15000u; g.power_limit_mw = 18000u;
+        g.gpu_util_pct = 95u; g.throttle_mask = 0ULL;
+        gp_session_record_sample(&ss, &g, 7400u, 0u);
+        assert(gp_session_format_html(&ss, "MX350", html, 65536u) > 0u);
+        assert(strstr(html, "GPU Temp / Power") != NULL);
+        assert(strstr(html, "1750 MHz") != NULL);
+        free(html);
+    }
+}
+
 int main(void) {
     test_guardrails();
     test_ini_parser();
@@ -676,6 +964,8 @@ int main(void) {
     test_json_compare_engine();
     test_autostart_xml_and_v060_config();
     test_v070_profiles_and_page_faults();
+    test_dxgi_swapchain_filtering();
+    test_v110_log_ring_and_theme_and_steam();
     printf("[PASS] All GamePulse v%s core & telemetry unit tests passed.\n", GP_VERSION);
     return 0;
 }

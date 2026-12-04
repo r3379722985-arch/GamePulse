@@ -86,7 +86,7 @@ static void normalize_exe_name(char *dst, size_t dst_cap, const char *raw) {
             dst[0] = '\0';
             return;
         }
-        strcat(tmp, ".exe");
+        memcpy(tmp + base_len, ".exe", 5);
     } else if (base_len >= sizeof(tmp)) {
         fprintf(stderr, "[Config][WARN] Ignoring overlong entry '%s' (max %u chars).\n",
                 tmp, (unsigned)(sizeof(tmp) - 1));
@@ -245,6 +245,7 @@ void gp_config_init_defaults(gp_config_t *cfg) {
     cfg->afterburner_idle_profile = 0u;
     copy_str_trunc(cfg->afterburner_path, sizeof(cfg->afterburner_path),
                    "C:\\Program Files (x86)\\MSI Afterburner\\MSIAfterburner.exe");
+    cfg->ui_theme = GP_THEME_AUTO;
     cfg->fallback_poll_ms = 2000;
     cfg->telemetry_interval_ms = 1000;
 
@@ -404,7 +405,7 @@ bool gp_config_parse_text(gp_config_t *cfg, const char *text) {
                 long pnum = strtol(val, &endp, 10);
                 if (endp != val && *endp == '\0' && pnum >= 0 && pnum <= 5) cfg->afterburner_idle_profile = (uint32_t)pnum;
                 else fprintf(stderr, "[Config][WARN] Invalid afterburner_idle_profile '%s' (expected 0..5).\n", val);
-            } else if (gp_str_ieq(key, "afterburner_path") && val[0] != '\0') {
+            } else if (gp_str_ieq(key, "afterburner_path")) {
                 copy_str_trunc(cfg->afterburner_path, sizeof(cfg->afterburner_path), val);
             } else if (gp_str_ieq(key, "power_plan_name") && val[0] != '\0') {
                 copy_str_trunc(cfg->power_plan_name, sizeof(cfg->power_plan_name), val);
@@ -419,6 +420,10 @@ bool gp_config_parse_text(gp_config_t *cfg, const char *text) {
                 else if (gp_str_ieq(val, "below_normal") || gp_str_ieq(val, "4")) cfg->throttle_mem_priority = GP_MEM_PRIO_BELOW_NORMAL;
                 else if (gp_str_ieq(val, "keep") || gp_str_ieq(val, "0")) cfg->throttle_mem_priority = GP_MEM_PRIO_KEEP;
                 else fprintf(stderr, "[Config][WARN] Invalid throttle_mem_priority '%s'.\n", val);
+            } else if (gp_str_ieq(key, "ui_theme")) {
+                if (gp_str_ieq(val, "light") || gp_str_ieq(val, "1")) cfg->ui_theme = GP_THEME_LIGHT;
+                else if (gp_str_ieq(val, "dark") || gp_str_ieq(val, "2")) cfg->ui_theme = GP_THEME_DARK;
+                else cfg->ui_theme = GP_THEME_AUTO;
             } else if (gp_str_ieq(key, "fallback_poll_ms")) {
                 char *endp = NULL;
                 long ms = strtol(val, &endp, 10);
@@ -512,6 +517,7 @@ gp_action_t gp_state_on_proc_start(gp_state_t *st, const gp_config_t *cfg,
     if (gp_is_watched_game(cfg, base)) {
         if (!state_has_game_pid(st, pid) && st->active_game_count < GP_MAX_ACTIVE_GAMES) {
             st->active_games[st->active_game_count].pid = pid;
+            st->active_games[st->active_game_count].primary_swapchain = 0;
             st->active_games[st->active_game_count].last_present_qpc = 0;
             st->active_games[st->active_game_count].last_page_faults = 0;
             st->active_games[st->active_game_count].recent_pf_delta = 0;
@@ -612,6 +618,7 @@ bool gp_state_record_throttled(gp_state_t *st, uint32_t pid, uint32_t orig_prior
     st->throttled[st->throttled_count].cpu_sets_pinned = cpu_sets_pinned;
     st->throttled[st->throttled_count].io_prio_applied = io_prio_applied;
     st->throttled[st->throttled_count].focus_lifted = false;
+    st->throttled[st->throttled_count].orig_captured = true;
     copy_str_trunc(st->throttled[st->throttled_count].name, GP_MAX_NAME_LEN, gp_basename(proc_name));
     st->throttled_count++;
     return true;
@@ -667,7 +674,7 @@ void gp_session_record_sample(gp_session_stats_t *ss, const gp_gpu_sample_t *gpu
     if (gpu->power_limit_mw > 0) ss->power_limit_mw = gpu->power_limit_mw;
 
     /* Exclude GPU_IDLE (menus / alt-tab) from active clock floor and throttle ratio */
-    is_idle_sample = ((gpu->throttle_mask & GP_THROTTLE_GPU_IDLE) != 0ULL) && (gpu->gpu_util_pct < 10u);
+    is_idle_sample = (gpu->core_mhz == 0u) || (((gpu->throttle_mask & GP_THROTTLE_GPU_IDLE) != 0ULL) && (gpu->gpu_util_pct < 10u));
     if (!is_idle_sample) {
         ss->active_gpu_samples++;
         if (gpu->core_mhz > 0) {
@@ -741,6 +748,9 @@ const char *gp_session_verdict(const gp_session_stats_t *ss) {
     }
     if (ss->min_free_ram_mb > 0 && ss->min_free_ram_mb < 1024u) {
         return "Free RAM dipped under 1 GB -> Consider adding memory-heavy apps to [throttle].";
+    }
+    if (ss->ft.stutter_page_faults >= 3u) {
+        return "Frequent page-fault stutters detected -> Check SSD health, shader cache, or RAM headroom.";
     }
     if (ss->ft.total_frames >= 120ULL && ss->ft.stutter_count > 0) {
         double stutter_pct = (100.0 * (double)ss->ft.stutter_count) / (double)ss->ft.total_frames;
@@ -922,6 +932,7 @@ size_t gp_config_format_ini(const gp_config_t *cfg, char *out, size_t cap) {
     const char *prio_s = "below_normal";
     const char *mem_s  = "very_low";
     const char *io_s   = "very_low";
+    const char *thm_s  = "auto";
     char hdr[2048];
     size_t pos = 0;
     size_t i;
@@ -938,6 +949,8 @@ size_t gp_config_format_ini(const gp_config_t *cfg, char *out, size_t cap) {
 
     if (cfg->throttle_io_priority == GP_IO_PRIO_LOW) io_s = "low";
     else if (cfg->throttle_io_priority == GP_IO_PRIO_KEEP) io_s = "keep";
+    if (cfg->ui_theme == GP_THEME_LIGHT) thm_s = "light";
+    else if (cfg->ui_theme == GP_THEME_DARK) thm_s = "dark";
 
     snprintf(hdr, sizeof(hdr),
         "# GamePulse v%s Configuration\n"
@@ -967,6 +980,7 @@ size_t gp_config_format_ini(const gp_config_t *cfg, char *out, size_t cap) {
         "afterburner_game_profile = %u\n"
         "afterburner_idle_profile = %u\n"
         "afterburner_path = %s\n"
+        "ui_theme = %s\n"
         "fallback_poll_ms = %u\n"
         "telemetry_interval_ms = %u\n\n"
         "[games]\n",
@@ -993,7 +1007,8 @@ size_t gp_config_format_ini(const gp_config_t *cfg, char *out, size_t cap) {
         cfg->power_plan_name[0] ? cfg->power_plan_name : "GamePulse-Performance",
         cfg->afterburner_game_profile,
         cfg->afterburner_idle_profile,
-        cfg->afterburner_path[0] ? cfg->afterburner_path : "C:\\Program Files (x86)\\MSI Afterburner\\MSIAfterburner.exe",
+        cfg->afterburner_path,
+        thm_s,
         cfg->fallback_poll_ms ? cfg->fallback_poll_ms : 2000u,
         cfg->telemetry_interval_ms ? cfg->telemetry_interval_ms : 1000u);
 
@@ -1122,7 +1137,7 @@ bool gp_config_bundle_parse_text(gp_config_bundle_t *b, const char *text) {
     gp_game_profile_t *cur_prof = NULL;
     char *base_lines;
     size_t base_pos = 0;
-    const size_t base_cap = 32768u;
+    const size_t base_cap = 65536u;
     const char *p;
     bool cleared_games = false;
     bool cleared_throttle = false;
@@ -1457,6 +1472,42 @@ void gp_topology_analyze(const gp_cpu_set_entry_t *entries, size_t count, gp_cpu
 }
 
 /* ==================== FRAMETIME HISTOGRAM & STUTTER ENGINE ==================== */
+bool gp_game_accept_present(gp_game_entry_t *ge, uint64_t swapchain_ptr,
+                            uint64_t qpc_ts, uint64_t qpc_freq, double *out_dt_ms) {
+    if (!ge || qpc_ts == 0ULL || qpc_freq == 0ULL) return false;
+    if (out_dt_ms) *out_dt_ms = 0.0;
+
+    if (swapchain_ptr != 0ULL) {
+        if (ge->primary_swapchain == 0ULL) {
+            ge->primary_swapchain = swapchain_ptr;
+            ge->last_present_qpc = qpc_ts;
+            return false;
+        }
+        if (swapchain_ptr != ge->primary_swapchain) {
+            /* Ignore secondary / overlay swapchains while primary is active (< 1s stale).
+               If primary has gone silent (> 1s, e.g. Alt-Tab / resolution change / swapchain recreate),
+               fail over cleanly to the new swapchain without recording the transition gap. */
+            if (ge->last_present_qpc > 0ULL && qpc_ts > ge->last_present_qpc) {
+                double stale_ms = ((double)(qpc_ts - ge->last_present_qpc) * 1000.0) / (double)qpc_freq;
+                if (stale_ms >= 1000.0) {
+                    ge->primary_swapchain = swapchain_ptr;
+                    ge->last_present_qpc = qpc_ts;
+                }
+            }
+            return false;
+        }
+    }
+
+    if (ge->last_present_qpc > 0ULL && qpc_ts > ge->last_present_qpc) {
+        double dt_ms = ((double)(qpc_ts - ge->last_present_qpc) * 1000.0) / (double)qpc_freq;
+        ge->last_present_qpc = qpc_ts;
+        if (out_dt_ms) *out_dt_ms = dt_ms;
+        return true;
+    }
+    ge->last_present_qpc = qpc_ts;
+    return false;
+}
+
 void gp_ft_reset(gp_frametime_stats_t *ft) {
     if (!ft) return;
     memset(ft, 0, sizeof(*ft));
@@ -1670,6 +1721,28 @@ void gp_session_record_timeline(gp_session_stats_t *ss, uint32_t elapsed_sec,
 }
 
 /* ==================== CRASH-SAFE STATE SNAPSHOT ==================== */
+
+void gp_state_build_snapshot(const gp_state_t *st, const char *saved_power_guid,
+                             uint32_t ab_idle_profile, const char *ab_path,
+                             gp_state_snapshot_t *out_snap) {
+    size_t i;
+    if (!out_snap) return;
+    memset(out_snap, 0, sizeof(*out_snap));
+    if (saved_power_guid && gp_is_valid_guid_str(saved_power_guid)) {
+        copy_str_trunc(out_snap->prev_power_guid, sizeof(out_snap->prev_power_guid), saved_power_guid);
+    }
+    if (ab_idle_profile >= 1u && ab_idle_profile <= 5u && ab_path && ab_path[0] != '\0') {
+        out_snap->afterburner_idle_profile = ab_idle_profile;
+        copy_str_trunc(out_snap->afterburner_path, sizeof(out_snap->afterburner_path), ab_path);
+    }
+    if (!st) return;
+    for (i = 0; i < st->throttled_count && out_snap->throttled_count < GP_MAX_THROTTLED; i++) {
+        const gp_throttled_entry_t *e = &st->throttled[i];
+        if (e->focus_lifted || !e->orig_captured) continue;
+        out_snap->throttled[out_snap->throttled_count++] = *e;
+    }
+}
+
 size_t gp_snapshot_format(const gp_state_snapshot_t *snap, char *out, size_t cap) {
     size_t pos = 0;
     size_t i;
@@ -2055,4 +2128,251 @@ size_t gp_format_autostart_xml(const char *exe_path, const char *work_dir,
         esc_dir);
     if (n < 0) { out[0] = '\0'; return 0; }
     return ((size_t)n >= cap) ? (cap - 1) : (size_t)n;
+}
+
+
+/* ==================== IN-MEMORY ACTION LOG RING BUFFER ==================== */
+void gp_log_init(gp_log_ring_t *ring) {
+    if (!ring) return;
+    memset(ring, 0, sizeof(*ring));
+    ring->next_seq = 1u;
+}
+
+void gp_log_push(gp_log_ring_t *ring, uint8_t level, const char *time_str, const char *text) {
+    gp_log_entry_t *slot;
+    if (!ring || !text || text[0] == '\0') return;
+    slot = &ring->entries[ring->head];
+    slot->seq = ring->next_seq++;
+    slot->level = level;
+    copy_str_trunc(slot->time_str, sizeof(slot->time_str), (time_str && time_str[0]) ? time_str : "--:--:--");
+    copy_str_trunc(slot->text, sizeof(slot->text), text);
+    ring->head = (ring->head + 1u) % GP_LOG_MAX_ENTRIES;
+    if (ring->count < GP_LOG_MAX_ENTRIES) {
+        ring->count++;
+    }
+}
+
+size_t gp_log_copy_recent(const gp_log_ring_t *ring, gp_log_entry_t *out, size_t max_items) {
+    size_t n, i;
+    if (!ring || !out || max_items == 0 || ring->count == 0) return 0;
+    n = (ring->count < max_items) ? ring->count : max_items;
+    for (i = 0; i < n; i++) {
+        /* Copy newest-first so index 0 is the most recent action */
+        size_t idx = (ring->head + GP_LOG_MAX_ENTRIES - 1u - i) % GP_LOG_MAX_ENTRIES;
+        out[i] = ring->entries[idx];
+    }
+    return n;
+}
+
+void gp_log_clear(gp_log_ring_t *ring) {
+    if (!ring) return;
+    ring->head = 0;
+    ring->count = 0;
+}
+
+/* ==================== PER-GAME PROFILE CRUD ==================== */
+bool gp_config_bundle_upsert_profile(gp_config_bundle_t *b, const gp_game_profile_t *prof) {
+    char norm[GP_MAX_NAME_LEN];
+    gp_game_profile_t *dst;
+    if (!b || !prof || prof->game_name[0] == '\0') return false;
+    normalize_exe_name(norm, sizeof(norm), prof->game_name);
+    if (norm[0] == '\0') return false;
+    dst = bundle_get_or_create_profile(b, norm);
+    if (!dst) return false;
+    *dst = *prof;
+    copy_str_trunc(dst->game_name, sizeof(dst->game_name), norm);
+    return true;
+}
+
+bool gp_config_bundle_remove_profile(gp_config_bundle_t *b, const char *game_name) {
+    char norm[GP_MAX_NAME_LEN];
+    size_t i, j;
+    if (!b || !game_name || game_name[0] == '\0') return false;
+    normalize_exe_name(norm, sizeof(norm), game_name);
+    if (norm[0] == '\0') return false;
+    for (i = 0; i < b->profile_count; i++) {
+        if (gp_str_ieq(b->profiles[i].game_name, norm)) {
+            for (j = i + 1u; j < b->profile_count; j++) {
+                b->profiles[j - 1u] = b->profiles[j];
+            }
+            b->profile_count--;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* ==================== PURE-C STEAM VDF / ACF PARSERS ==================== */
+static const char *vdf_read_quoted(const char *p, char *out, size_t cap) {
+    size_t j = 0;
+    if (!p || *p != '"') return NULL;
+    p++;
+    while (*p && *p != '"') {
+        char c = *p++;
+        if (c == '\\' && *p) {
+            char next = *p++;
+            if (next == '\\' || next == '"') c = next;
+            else if (next == 'n') c = '\n';
+            else if (next == 't') c = '\t';
+            else c = next;
+        }
+        if (out && j + 1u < cap) out[j++] = c;
+    }
+    if (out && cap > 0) out[j] = '\0';
+    return (*p == '"') ? (p + 1) : p;
+}
+
+static bool vdf_next_kv(const char **io_p, char *key, size_t kcap, char *val, size_t vcap) {
+    const char *p = *io_p;
+    while (*p) {
+        while (*p && (isspace((unsigned char)*p) || *p == '{' || *p == '}')) p++;
+        if (p[0] == '/' && p[1] == '/') {
+            while (*p && *p != '\n') p++;
+            continue;
+        }
+        if (*p != '"') {
+            if (*p) { p++; continue; }
+            break;
+        }
+        p = vdf_read_quoted(p, key, kcap);
+        if (!p) break;
+        while (*p && (*p == ' ' || *p == '\t')) p++;
+        if (*p == '"') {
+            p = vdf_read_quoted(p, val, vcap);
+            *io_p = p ? p : "";
+            return true;
+        }
+    }
+    *io_p = p;
+    return false;
+}
+
+static void normalize_win_path_slashes(char *p) {
+    size_t len, i;
+    if (!p) return;
+    for (i = 0; p[i] != '\0'; i++) {
+        if (p[i] == '/') p[i] = '\\';
+    }
+    len = strlen(p);
+    while (len > 3u && p[len - 1u] == '\\') {
+        p[--len] = '\0';
+    }
+}
+
+size_t gp_parse_steam_library_paths(const char *vdf_text, char out_paths[][GP_MAX_PATH_UTF8], size_t max_paths) {
+    const char *p = vdf_text;
+    char key[64], val[GP_MAX_PATH_UTF8];
+    size_t count = 0;
+
+    if (!vdf_text || !out_paths || max_paths == 0) return 0;
+    while (count < max_paths && vdf_next_kv(&p, key, sizeof(key), val, sizeof(val))) {
+        if (gp_str_ieq(key, "path") && val[0] != '\0') {
+            bool dup = false;
+            size_t i;
+            normalize_win_path_slashes(val);
+            for (i = 0; i < count; i++) {
+                if (gp_str_ieq(out_paths[i], val)) { dup = true; break; }
+            }
+            if (!dup) {
+                copy_str_trunc(out_paths[count], GP_MAX_PATH_UTF8, val);
+                count++;
+            }
+        }
+    }
+    return count;
+}
+
+bool gp_parse_steam_acf_meta(const char *acf_text, char *out_name, size_t name_cap,
+                             char *out_installdir, size_t dir_cap, uint32_t *out_appid) {
+    const char *p = acf_text;
+    char key[64], val[GP_MAX_PATH_UTF8];
+    bool got_dir = false;
+
+    if (out_name && name_cap > 0) out_name[0] = '\0';
+    if (out_installdir && dir_cap > 0) out_installdir[0] = '\0';
+    if (out_appid) *out_appid = 0u;
+    if (!acf_text) return false;
+
+    while (vdf_next_kv(&p, key, sizeof(key), val, sizeof(val))) {
+        if (gp_str_ieq(key, "appid") && out_appid && *out_appid == 0u) {
+            unsigned long u = strtoul(val, NULL, 10);
+            *out_appid = (uint32_t)u;
+        } else if (gp_str_ieq(key, "name") && out_name && out_name[0] == '\0') {
+            copy_str_trunc(out_name, name_cap, val);
+        } else if (gp_str_ieq(key, "installdir") && out_installdir && out_installdir[0] == '\0') {
+            copy_str_trunc(out_installdir, dir_cap, val);
+            got_dir = (out_installdir[0] != '\0');
+        }
+    }
+    return got_dir;
+}
+
+bool gp_is_non_game_helper_exe(const char *exe_name) {
+    static const char *const k_helper_pats[] = {
+        "unins*.exe", "vc_redist*.exe", "vcredist*.exe", "dxsetup*.exe",
+        "dotnet*.exe", "ndp*.exe", "oalinst*.exe", "physx*.exe",
+        "*crash*.exe", "*prereq*.exe", "*setup*.exe", "*redist*.exe",
+        "*install*.exe", "*update*.exe", "*patcher*.exe", "*helper*.exe",
+        "*reporter*.exe", "*cef*process*.exe", "*webhelper*.exe", "*webengine*.exe",
+        "wallpaper*.exe", "losslessscaling*.exe", "soundpad*.exe",
+        "vrmonitor*.exe", "vrserver*.exe", "7z*.exe", "battleye*.exe",
+        "beclient*.exe", "easyanticheat*.exe", "eac_*.exe", "anticheat*.exe",
+        "benchmark*.exe", "config*.exe", "settings*.exe", "tool*.exe",
+        "editor*.exe", "server*.exe", "dedicated*.exe", "dxdiag*.exe"
+    };
+    const char *base;
+    size_t i;
+    if (!exe_name || exe_name[0] == '\0') return true;
+    base = gp_basename(exe_name);
+    if (gp_is_hard_protected(base)) return true;
+    for (i = 0; i < sizeof(k_helper_pats) / sizeof(k_helper_pats[0]); i++) {
+        if (gp_wildcard_imatch(k_helper_pats[i], base)) return true;
+    }
+    return false;
+}
+
+bool gp_is_steam_non_game_appid(uint32_t appid) {
+    static const uint32_t k_non_game_appids[] = {
+        228980u,  /* Steamworks Common Redistributables */
+        250820u,  /* SteamVR */
+        431960u,  /* Wallpaper Engine */
+        993090u,  /* Lossless Scaling */
+        629520u,  /* Soundpad */
+        388080u,  /* Borderless Gaming */
+        223850u,  /* 3DMark */
+        431730u,  /* Aseprite */
+        365670u,  /* Blender */
+        1070560u, /* Steam Linux Runtime */
+        1391110u, /* Steam Linux Runtime - Soldier */
+        1628350u  /* Steam Linux Runtime - Sniper */
+    };
+    size_t i;
+    for (i = 0; i < sizeof(k_non_game_appids) / sizeof(k_non_game_appids[0]); i++) {
+        if (appid == k_non_game_appids[i]) return true;
+    }
+    return false;
+}
+
+
+bool gp_win32_prio_should_lower(uint32_t cur_prio_class, gp_throttle_prio_t target) {
+    /* Win32 priority class numeric ranks (never elevate a process already lower/equal):
+       IDLE=0x40 (rank 1), BELOW_NORMAL=0x4000 (rank 2), NORMAL=0x20 (rank 3),
+       ABOVE_NORMAL=0x8000 (rank 4), HIGH=0x80 (rank 5), REALTIME=0x100 (rank 6). */
+    int cur_rank = 0;
+    int dst_rank = 0;
+
+    if (target == GP_PRIO_IDLE) dst_rank = 1;
+    else if (target == GP_PRIO_BELOW_NORMAL) dst_rank = 2;
+    else return false;
+
+    switch (cur_prio_class) {
+    case 0x00000040u: cur_rank = 1; break; /* IDLE_PRIORITY_CLASS */
+    case 0x00004000u: cur_rank = 2; break; /* BELOW_NORMAL_PRIORITY_CLASS */
+    case 0x00000020u: cur_rank = 3; break; /* NORMAL_PRIORITY_CLASS */
+    case 0x00008000u: cur_rank = 4; break; /* ABOVE_NORMAL_PRIORITY_CLASS */
+    case 0x00000080u: cur_rank = 5; break; /* HIGH_PRIORITY_CLASS */
+    case 0x00000100u: cur_rank = 6; break; /* REALTIME_PRIORITY_CLASS */
+    default: return false; /* Unknown or GetPriorityClass failure (0): do not touch */
+    }
+    return cur_rank > dst_rank;
 }

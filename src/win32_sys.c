@@ -9,6 +9,7 @@
 #include <windows.h>
 #include <evntrace.h>
 #include <evntcons.h>
+#include <tdh.h>
 #include <powrprof.h>
 #include <tlhelp32.h>
 #include <shellapi.h>
@@ -50,6 +51,304 @@ typedef struct _GP_MEMORY_PRIORITY_INFO {
 typedef MEMORY_PRIORITY_INFORMATION GP_MEMORY_PRIORITY_INFO;
 #endif
 
+#ifndef PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+#define PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION 0x4
+#endif
+#ifndef EVENT_HEADER_FLAG_64_BIT_HEADER
+#define EVENT_HEADER_FLAG_64_BIT_HEADER 0x0040
+#endif
+#define GP_DXGI_PRESENT_TEST 0x00000001u
+#define GP_APP_ICON_RES_ID   101u
+
+/* Dynamic TDH (tdh.dll) loader (INIT_ONCE thread-safe, zero extra .lib).
+   Resolves DXGI Present_Start (42) / PresentMultiplaneOverlay_Start (55) field byte offsets
+   ONCE per (EventId, Version, PointerSize) via TdhGetEventInformation -> 0 TDH calls/frame on hot path. */
+typedef ULONG (WINAPI *pfn_TdhGetEventInformation)(PEVENT_RECORD, ULONG, PTDH_CONTEXT, PTRACE_EVENT_INFO, PULONG);
+typedef ULONG (WINAPI *pfn_TdhGetPropertySize)(PEVENT_RECORD, ULONG, PTDH_CONTEXT, ULONG, PPROPERTY_DATA_DESCRIPTOR, PULONG);
+typedef ULONG (WINAPI *pfn_TdhGetProperty)(PEVENT_RECORD, ULONG, PTDH_CONTEXT, ULONG, PPROPERTY_DATA_DESCRIPTOR, ULONG, PBYTE);
+
+static INIT_ONCE                  g_tdh_once           = INIT_ONCE_STATIC_INIT;
+static pfn_TdhGetEventInformation g_fn_tdh_get_ev_info = NULL;
+static pfn_TdhGetPropertySize     g_fn_tdh_get_prop_sz = NULL;
+static pfn_TdhGetProperty         g_fn_tdh_get_prop    = NULL;
+
+typedef struct {
+    USHORT   event_id;
+    UCHAR    version;
+    UCHAR    ptr_size;
+    bool     fast_valid;
+    bool     has_swap;
+    bool     has_flags;
+    uint32_t swap_offset;
+    uint32_t swap_size;
+    uint32_t flags_offset;
+    uint32_t flags_size;
+} gp_dxgi_layout_slot_t;
+
+#define GP_MAX_DXGI_LAYOUTS 8u
+static gp_dxgi_layout_slot_t g_dxgi_layouts[GP_MAX_DXGI_LAYOUTS];
+static size_t                g_dxgi_layout_count = 0u;
+
+static BOOL CALLBACK init_tdh_once_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    HMODULE h_tdh;
+    FARPROC sym;
+    (void)once; (void)param; (void)ctx;
+    h_tdh = LoadLibraryW(L"tdh.dll");
+    if (!h_tdh) return TRUE;
+    sym = GetProcAddress(h_tdh, "TdhGetEventInformation");
+    if (sym) memcpy(&g_fn_tdh_get_ev_info, &sym, sizeof(g_fn_tdh_get_ev_info));
+    sym = GetProcAddress(h_tdh, "TdhGetPropertySize");
+    if (sym) memcpy(&g_fn_tdh_get_prop_sz, &sym, sizeof(g_fn_tdh_get_prop_sz));
+    sym = GetProcAddress(h_tdh, "TdhGetProperty");
+    if (sym) memcpy(&g_fn_tdh_get_prop, &sym, sizeof(g_fn_tdh_get_prop));
+    return TRUE;
+}
+
+static void load_tdh_api(void) {
+    InitOnceExecuteOnce(&g_tdh_once, init_tdh_once_cb, NULL, NULL);
+}
+
+static bool tdh_read_u64_prop(PEVENT_RECORD ev, const WCHAR *prop_name, uint64_t *out_val) {
+    PROPERTY_DATA_DESCRIPTOR desc;
+    ULONG sz = 0;
+    BYTE buf[8];
+    if (!g_fn_tdh_get_prop_sz || !g_fn_tdh_get_prop || !ev || !prop_name || !out_val) return false;
+    desc.PropertyName = (ULONGLONG)(uintptr_t)prop_name;
+    desc.ArrayIndex   = 0xFFFFFFFFu;
+    desc.Reserved     = 0u;
+    if (g_fn_tdh_get_prop_sz(ev, 0u, NULL, 1u, &desc, &sz) != ERROR_SUCCESS) return false;
+    if (sz == 0u || sz > sizeof(buf)) return false;
+    memset(buf, 0, sizeof(buf));
+    if (g_fn_tdh_get_prop(ev, 0u, NULL, 1u, &desc, sz, buf) != ERROR_SUCCESS) return false;
+    if (sz == 8u) {
+        uint64_t v = 0;
+        memcpy(&v, buf, 8u);
+        *out_val = v;
+        return true;
+    }
+    if (sz == 4u) {
+        uint32_t v = 0;
+        memcpy(&v, buf, 4u);
+        *out_val = (uint64_t)v;
+        return true;
+    }
+    return false;
+}
+
+/* Official Windows SDK _TDH_IN_TYPE numeric values (mingw-w64 <tdh.h> omits this enum). */
+#define GP_TDH_INTYPE_INT8         3u
+#define GP_TDH_INTYPE_UINT8        4u
+#define GP_TDH_INTYPE_INT16        5u
+#define GP_TDH_INTYPE_UINT16       6u
+#define GP_TDH_INTYPE_INT32        7u
+#define GP_TDH_INTYPE_UINT32       8u
+#define GP_TDH_INTYPE_INT64        9u
+#define GP_TDH_INTYPE_UINT64       10u
+#define GP_TDH_INTYPE_FLOAT        11u
+#define GP_TDH_INTYPE_DOUBLE       12u
+#define GP_TDH_INTYPE_BOOLEAN      13u
+#define GP_TDH_INTYPE_GUID         15u
+#define GP_TDH_INTYPE_POINTER      16u
+#define GP_TDH_INTYPE_FILETIME     17u
+#define GP_TDH_INTYPE_SYSTEMTIME   18u
+#define GP_TDH_INTYPE_HEXINT32     20u
+#define GP_TDH_INTYPE_HEXINT64     21u
+#define GP_TDH_INTYPE_UNICODECHAR  306u
+#define GP_TDH_INTYPE_ANSICHAR     307u
+#define GP_TDH_INTYPE_SIZET        308u
+
+static uint32_t tdh_fixed_prop_size(USHORT in_type, USHORT declared_len, uint32_t ptr_size) {
+    switch ((uint32_t)in_type) {
+    case GP_TDH_INTYPE_POINTER:
+    case GP_TDH_INTYPE_SIZET:
+        return ptr_size;
+    case GP_TDH_INTYPE_INT8:
+    case GP_TDH_INTYPE_UINT8:
+    case GP_TDH_INTYPE_ANSICHAR:
+        return 1u;
+    case GP_TDH_INTYPE_INT16:
+    case GP_TDH_INTYPE_UINT16:
+    case GP_TDH_INTYPE_UNICODECHAR:
+        return 2u;
+    case GP_TDH_INTYPE_INT32:
+    case GP_TDH_INTYPE_UINT32:
+    case GP_TDH_INTYPE_HEXINT32:
+    case GP_TDH_INTYPE_FLOAT:
+    case GP_TDH_INTYPE_BOOLEAN:
+        return 4u;
+    case GP_TDH_INTYPE_INT64:
+    case GP_TDH_INTYPE_UINT64:
+    case GP_TDH_INTYPE_HEXINT64:
+    case GP_TDH_INTYPE_DOUBLE:
+    case GP_TDH_INTYPE_FILETIME:
+        return 8u;
+    case GP_TDH_INTYPE_GUID:
+    case GP_TDH_INTYPE_SYSTEMTIME:
+        return 16u;
+    default:
+        return (declared_len > 0u) ? (uint32_t)declared_len : 0u;
+    }
+}
+
+static const gp_dxgi_layout_slot_t *get_or_resolve_dxgi_layout(PEVENT_RECORD ev) {
+    USHORT eid = ev->EventHeader.EventDescriptor.Id;
+    UCHAR ver  = ev->EventHeader.EventDescriptor.Version;
+    UCHAR psz  = ((ev->EventHeader.Flags & EVENT_HEADER_FLAG_64_BIT_HEADER) != 0u) ? 8u : 4u;
+    size_t i;
+    gp_dxgi_layout_slot_t *slot;
+    ULONG tei_sz = 0;
+    PTRACE_EVENT_INFO tei = NULL;
+
+    for (i = 0; i < g_dxgi_layout_count; i++) {
+        if (g_dxgi_layouts[i].event_id == eid &&
+            g_dxgi_layouts[i].version  == ver &&
+            g_dxgi_layouts[i].ptr_size == psz) {
+            return &g_dxgi_layouts[i];
+        }
+    }
+    if (g_dxgi_layout_count >= GP_MAX_DXGI_LAYOUTS) return NULL;
+    slot = &g_dxgi_layouts[g_dxgi_layout_count++];
+    memset(slot, 0, sizeof(*slot));
+    slot->event_id = eid;
+    slot->version  = ver;
+    slot->ptr_size = psz;
+
+    load_tdh_api();
+    if (!g_fn_tdh_get_ev_info) return slot;
+    if (g_fn_tdh_get_ev_info(ev, 0u, NULL, NULL, &tei_sz) != ERROR_INSUFFICIENT_BUFFER ||
+        tei_sz < sizeof(TRACE_EVENT_INFO) || tei_sz > 65536u) {
+        return slot;
+    }
+    tei = (PTRACE_EVENT_INFO)malloc(tei_sz);
+    if (!tei) return slot;
+
+    if (g_fn_tdh_get_ev_info(ev, 0u, NULL, tei, &tei_sz) == ERROR_SUCCESS) {
+        uint32_t cur_off = 0u;
+        ULONG p;
+        for (p = 0; p < tei->TopLevelPropertyCount; p++) {
+            const EVENT_PROPERTY_INFO *epi = &tei->EventPropertyInfoArray[p];
+            uint32_t prop_sz;
+            if ((epi->Flags & (PropertyStruct | PropertyParamCount | PropertyParamLength)) != 0 ||
+                epi->count != 1u) {
+                break;
+            }
+            prop_sz = tdh_fixed_prop_size(epi->nonStructType.InType, epi->length, (uint32_t)psz);
+            if (prop_sz == 0u) break;
+
+            if (epi->NameOffset > 0u && epi->NameOffset < tei_sz) {
+                const WCHAR *pname = (const WCHAR *)(const void *)((const BYTE *)tei + epi->NameOffset);
+                if (!slot->has_swap &&
+                    (_wcsicmp(pname, L"pIDXGISwapChain") == 0 || _wcsicmp(pname, L"pSwapchain") == 0) &&
+                    (prop_sz == 4u || prop_sz == 8u)) {
+                    slot->has_swap    = true;
+                    slot->swap_offset = cur_off;
+                    slot->swap_size   = prop_sz;
+                } else if (!slot->has_flags &&
+                           _wcsicmp(pname, L"Flags") == 0 &&
+                           (prop_sz == 4u || prop_sz == 8u)) {
+                    slot->has_flags    = true;
+                    slot->flags_offset = cur_off;
+                    slot->flags_size   = prop_sz;
+                }
+            }
+            cur_off += prop_sz;
+            if (slot->has_swap && slot->has_flags) break;
+        }
+        if (slot->has_swap || slot->has_flags) {
+            slot->fast_valid = true;
+        }
+    }
+    free(tei);
+    return slot;
+}
+
+static bool read_u64_from_userdata(const BYTE *data, ULONG data_len, uint32_t off, uint32_t sz, uint64_t *out) {
+    if (!data || !out || off + sz > (uint32_t)data_len) return false;
+    if (sz == 8u) {
+        uint64_t v = 0;
+        memcpy(&v, data + off, 8u);
+        *out = v;
+        return true;
+    }
+    if (sz == 4u) {
+        uint32_t v = 0;
+        memcpy(&v, data + off, 4u);
+        *out = (uint64_t)v;
+        return true;
+    }
+    return false;
+}
+
+#define GP_FAST_GAME_PID_SLOTS 8u
+static volatile LONG g_tracked_game_pids[GP_FAST_GAME_PID_SLOTS];
+static volatile LONG g_tracked_game_count = 0;
+
+void gp_win32_set_tracked_game_pids(const uint32_t *pids, size_t count) {
+    size_t i;
+    size_t n = (pids && count > 0) ? count : 0;
+    if (n > GP_FAST_GAME_PID_SLOTS) n = GP_FAST_GAME_PID_SLOTS;
+    for (i = 0; i < GP_FAST_GAME_PID_SLOTS; i++) {
+        LONG v = (i < n) ? (LONG)pids[i] : 0;
+        InterlockedExchange(&g_tracked_game_pids[i], v);
+    }
+    InterlockedExchange(&g_tracked_game_count, (LONG)n);
+}
+
+static bool is_fast_tracked_game_pid(uint32_t pid) {
+    LONG cnt = InterlockedCompareExchange(&g_tracked_game_count, 0, 0);
+    LONG i;
+    if (cnt <= 0 || pid == 0u) return false;
+    if (cnt > (LONG)GP_FAST_GAME_PID_SLOTS) cnt = (LONG)GP_FAST_GAME_PID_SLOTS;
+    for (i = 0; i < cnt; i++) {
+        if ((uint32_t)InterlockedCompareExchange(&g_tracked_game_pids[i], 0, 0) == pid) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void *gp_win32_load_app_icon_id(uint32_t res_id, int cx, int cy) {
+    HANDLE h = LoadImageW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(res_id),
+                          IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR | LR_SHARED);
+    if (!h && res_id != GP_APP_ICON_RES_ID) {
+        h = LoadImageW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(GP_APP_ICON_RES_ID),
+                       IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR | LR_SHARED);
+    }
+    if (!h) {
+        h = LoadImageW(NULL, MAKEINTRESOURCEW(32512), IMAGE_ICON, cx, cy, LR_SHARED);
+    }
+    return (void *)h;
+}
+
+void *gp_win32_load_app_icon(int cx, int cy) {
+    return gp_win32_load_app_icon_id(GP_APP_ICON_RES_ID, cx, cy);
+}
+
+bool gp_win32_is_system_dark_mode(void) {
+    HKEY hkey = NULL;
+    DWORD val = 1u;
+    DWORD sz = (DWORD)sizeof(val);
+    DWORD type = 0u;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                      L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                      0, KEY_QUERY_VALUE, &hkey) == ERROR_SUCCESS) {
+        if (RegQueryValueExW(hkey, L"AppsUseLightTheme", NULL, &type, (LPBYTE)&val, &sz) == ERROR_SUCCESS &&
+            type == REG_DWORD) {
+            RegCloseKey(hkey);
+            return val == 0u;
+        }
+        RegCloseKey(hkey);
+    }
+    return false;
+}
+
+void gp_win32_format_local_time(char *out, size_t cap) {
+    SYSTEMTIME st;
+    if (!out || cap == 0) return;
+    GetLocalTime(&st);
+    snprintf(out, cap, "%02u:%02u:%02u",
+             (unsigned)st.wHour, (unsigned)st.wMinute, (unsigned)st.wSecond);
+}
 #define GP_ETW_SESSION_NAME L"GamePulse_ETW_Session"
 #define GP_WINEVENT_KEYWORD_PROCESS 0x10ULL
 
@@ -85,21 +384,25 @@ _Static_assert(offsetof(gp_win_cpu_set_info_t, EfficiencyClass) == 18, "Efficien
 typedef BOOL (WINAPI *pfn_GetSystemCpuSetInformation)(void *, ULONG, PULONG, HANDLE, ULONG);
 typedef BOOL (WINAPI *pfn_SetProcessDefaultCpuSets)(HANDLE, const ULONG *, ULONG);
 
+static INIT_ONCE                      g_cpu_set_once    = INIT_ONCE_STATIC_INIT;
 static pfn_GetSystemCpuSetInformation g_fn_get_cpu_sets = NULL;
 static pfn_SetProcessDefaultCpuSets   g_fn_set_cpu_sets = NULL;
-static bool g_cpu_set_api_loaded = false;
 
-static void load_cpu_set_api(void) {
+static BOOL CALLBACK init_cpu_set_once_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     HMODULE k32;
     FARPROC sym;
-    if (g_cpu_set_api_loaded) return;
-    g_cpu_set_api_loaded = true;
+    (void)once; (void)param; (void)ctx;
     k32 = GetModuleHandleW(L"kernel32.dll");
-    if (!k32) return;
+    if (!k32) return TRUE;
     sym = GetProcAddress(k32, "GetSystemCpuSetInformation");
     if (sym) memcpy(&g_fn_get_cpu_sets, &sym, sizeof(g_fn_get_cpu_sets));
     sym = GetProcAddress(k32, "SetProcessDefaultCpuSets");
     if (sym) memcpy(&g_fn_set_cpu_sets, &sym, sizeof(g_fn_set_cpu_sets));
+    return TRUE;
+}
+
+static void load_cpu_set_api(void) {
+    InitOnceExecuteOnce(&g_cpu_set_once, init_cpu_set_once_cb, NULL, NULL);
 }
 
 
@@ -107,9 +410,9 @@ typedef LONG (WINAPI *pfn_NtQueryInformationProcess)(HANDLE, ULONG, PVOID, ULONG
 typedef LONG (WINAPI *pfn_NtSetInformationProcess)(HANDLE, ULONG, PVOID, ULONG);
 #define GP_NT_PROCESS_IO_PRIORITY 33u
 
+static INIT_ONCE                     g_nt_io_once       = INIT_ONCE_STATIC_INIT;
 static pfn_NtQueryInformationProcess g_fn_nt_query_proc = NULL;
 static pfn_NtSetInformationProcess   g_fn_nt_set_proc   = NULL;
-static bool g_nt_io_api_loaded = false;
 static bool g_can_restore_io_prio = false;
 
 static bool enable_inc_base_priority_priv(void) {
@@ -156,10 +459,10 @@ typedef struct {
     SIZE_T PeakPagefileUsage;
 } gp_proc_mem_counters_t;
 
-static pfn_NtQueryTimerResolution g_fn_nt_q_timer = NULL;
-static pfn_NtSetTimerResolution   g_fn_nt_s_timer = NULL;
+static INIT_ONCE                  g_timer_mem_once  = INIT_ONCE_STATIC_INIT;
+static pfn_NtQueryTimerResolution g_fn_nt_q_timer   = NULL;
+static pfn_NtSetTimerResolution   g_fn_nt_s_timer   = NULL;
 static pfn_GetProcessMemoryInfo   g_fn_get_proc_mem = NULL;
-static bool g_timer_mem_api_loaded = false;
 static bool g_high_res_timer_active = false;
 static ULONG g_orig_timer_res = 0u;
 
@@ -195,25 +498,44 @@ _Static_assert(offsetof(gp_sys_proc_info_t, UniqueProcessId) == 80, "SYSTEM_PROC
 _Static_assert(offsetof(gp_sys_proc_info_t, UniqueProcessId) == 68, "SYSTEM_PROCESS_INFORMATION x86 ABI mismatch");
 #endif
 
-static pfn_NtQuerySystemInformation g_fn_nt_q_sysinfo = NULL;
-static bool g_nt_sysinfo_loaded = false;
+static INIT_ONCE                    g_nt_sysinfo_once  = INIT_ONCE_STATIC_INIT;
+static pfn_NtQuerySystemInformation g_fn_nt_q_sysinfo  = NULL;
+static CRITICAL_SECTION             g_sysinfo_buf_lock;
+static BYTE                        *g_sysinfo_buf      = NULL;
+static ULONG                        g_sysinfo_buf_cap  = 0u;
+static bool                         g_sysinfo_lock_ok  = false;
 
-static void load_nt_sysinfo_api(void) {
+static BOOL CALLBACK init_nt_sysinfo_once_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     HMODULE ntdll;
     FARPROC sym;
-    if (g_nt_sysinfo_loaded) return;
-    g_nt_sysinfo_loaded = true;
+    (void)once; (void)param; (void)ctx;
+    InitializeCriticalSection(&g_sysinfo_buf_lock);
+    g_sysinfo_lock_ok = true;
     ntdll = GetModuleHandleW(L"ntdll.dll");
-    if (!ntdll) return;
+    if (!ntdll) return TRUE;
     sym = GetProcAddress(ntdll, "NtQuerySystemInformation");
     if (sym) memcpy(&g_fn_nt_q_sysinfo, &sym, sizeof(g_fn_nt_q_sysinfo));
+    return TRUE;
 }
 
-static void load_timer_and_mem_api(void) {
+static void load_nt_sysinfo_api(void) {
+    InitOnceExecuteOnce(&g_nt_sysinfo_once, init_nt_sysinfo_once_cb, NULL, NULL);
+}
+
+void gp_win32_cleanup_sys_buffers(void) {
+    if (g_sysinfo_lock_ok) {
+        EnterCriticalSection(&g_sysinfo_buf_lock);
+        free(g_sysinfo_buf);
+        g_sysinfo_buf = NULL;
+        g_sysinfo_buf_cap = 0u;
+        LeaveCriticalSection(&g_sysinfo_buf_lock);
+    }
+}
+
+static BOOL CALLBACK init_timer_mem_once_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     HMODULE ntdll, k32;
     FARPROC sym;
-    if (g_timer_mem_api_loaded) return;
-    g_timer_mem_api_loaded = true;
+    (void)once; (void)param; (void)ctx;
     ntdll = GetModuleHandleW(L"ntdll.dll");
     if (ntdll) {
         sym = GetProcAddress(ntdll, "NtQueryTimerResolution");
@@ -227,6 +549,23 @@ static void load_timer_and_mem_api(void) {
         if (!sym) sym = GetProcAddress(k32, "GetProcessMemoryInfo");
         if (sym) memcpy(&g_fn_get_proc_mem, &sym, sizeof(g_fn_get_proc_mem));
     }
+    return TRUE;
+}
+
+static void load_timer_and_mem_api(void) {
+    InitOnceExecuteOnce(&g_timer_mem_once, init_timer_mem_once_cb, NULL, NULL);
+}
+
+static void set_self_ignore_timer_res_opt_out(bool opt_out) {
+    /* On Windows 11 22H2+, Windows ignores NtSetTimerResolution/timeBeginPeriod from
+       hidden/minimized tray processes unless PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+       is explicitly disabled on the calling process. Silently ignored on Win10 (err=87). */
+    GP_PROCESS_POWER_THROTTLING_STATE pts;
+    memset(&pts, 0, sizeof(pts));
+    pts.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    pts.ControlMask = opt_out ? PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION : 0u;
+    pts.StateMask = 0u;
+    (void)SetProcessInformation(GetCurrentProcess(), GP_PROC_INFO_POWER_THROTTLING, &pts, sizeof(pts));
 }
 
 bool gp_win32_set_high_res_timer(bool enable, uint32_t *out_period_100ns) {
@@ -236,15 +575,21 @@ bool gp_win32_set_high_res_timer(bool enable, uint32_t *out_period_100ns) {
 
     if (enable) {
         if (!g_fn_nt_s_timer) return false;
-        if (!g_high_res_timer_active && g_fn_nt_q_timer) {
-            if (g_fn_nt_q_timer(&min_r, &max_r, &cur_r) >= 0) g_orig_timer_res = cur_r;
-        }
-        /* Request 0.5 ms (5000 * 100 ns) */
-        if (g_fn_nt_s_timer(5000u, TRUE, &cur_r) >= 0) {
+        set_self_ignore_timer_res_opt_out(true);
+        {
+            ULONG desired = 5000u; /* 0.5 ms target (5000 * 100 ns) */
+            if (g_fn_nt_q_timer && g_fn_nt_q_timer(&min_r, &max_r, &cur_r) >= 0) {
+                if (!g_high_res_timer_active) g_orig_timer_res = cur_r;
+                /* Clamp to hardware-supported finest resolution (max_r is smallest 100ns interval) */
+                if (max_r > desired) desired = max_r;
+            }
+            if (g_fn_nt_s_timer(desired, TRUE, &cur_r) >= 0) {
             g_high_res_timer_active = true;
-            if (out_period_100ns) *out_period_100ns = (uint32_t)cur_r;
-            return true;
+                if (out_period_100ns) *out_period_100ns = (uint32_t)cur_r;
+                return true;
+            }
         }
+        set_self_ignore_timer_res_opt_out(false);
         return false;
     } else {
         if (!g_high_res_timer_active) return true;
@@ -252,6 +597,7 @@ bool gp_win32_set_high_res_timer(bool enable, uint32_t *out_period_100ns) {
             ULONG target = (g_orig_timer_res > 0u) ? g_orig_timer_res : 156250u;
             (void)g_fn_nt_s_timer(target, FALSE, &cur_r);
         }
+        set_self_ignore_timer_res_opt_out(false);
         g_high_res_timer_active = false;
         return true;
     }
@@ -274,18 +620,22 @@ uint32_t gp_win32_query_page_faults(uint32_t pid) {
     return (uint32_t)pmc.PageFaultCount;
 }
 
-static void load_nt_io_api(void) {
+static BOOL CALLBACK init_nt_io_once_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     HMODULE ntdll;
     FARPROC sym;
-    if (g_nt_io_api_loaded) return;
-    g_nt_io_api_loaded = true;
+    (void)once; (void)param; (void)ctx;
     ntdll = GetModuleHandleW(L"ntdll.dll");
-    if (!ntdll) return;
+    if (!ntdll) return TRUE;
     sym = GetProcAddress(ntdll, "NtQueryInformationProcess");
     if (sym) memcpy(&g_fn_nt_query_proc, &sym, sizeof(g_fn_nt_query_proc));
     sym = GetProcAddress(ntdll, "NtSetInformationProcess");
     if (sym) memcpy(&g_fn_nt_set_proc, &sym, sizeof(g_fn_nt_set_proc));
     g_can_restore_io_prio = enable_inc_base_priority_priv();
+    return TRUE;
+}
+
+static void load_nt_io_api(void) {
+    InitOnceExecuteOnce(&g_nt_io_once, init_nt_io_once_cb, NULL, NULL);
 }
 
 static const GUID k_guid_balanced = {
@@ -308,6 +658,9 @@ static const GUID k_set_proc_min = {
 };
 static const GUID k_set_proc_max = {
     0xbc5038f7u, 0x23e0u, 0x4960u, { 0x96, 0xda, 0x33, 0xab, 0xaf, 0x59, 0x35, 0xec }
+};
+static const GUID k_set_perf_epp = {
+    0x36687f9eu, 0xe3a5u, 0x4dbfu, { 0xb1, 0xdc, 0x15, 0xeb, 0x38, 0x1c, 0x68, 0x63 }
 };
 static const GUID k_sub_pcie = {
     0x501a4d13u, 0x42afu, 0x4429u, { 0x9f, 0xd1, 0xa8, 0x21, 0x8c, 0x26, 0x8e, 0x20 }
@@ -411,7 +764,33 @@ static void wide_to_utf8(const WCHAR *w, char *out, size_t cap) {
     free(tmp);
 }
 
+static void enable_dpi_awareness(void) {
+    typedef BOOL (WINAPI *pfn_SetProcessDpiAwarenessContext)(HANDLE);
+    typedef BOOL (WINAPI *pfn_SetProcessDPIAware)(void);
+    HMODULE u32 = GetModuleHandleW(L"user32.dll");
+    if (!u32) u32 = LoadLibraryW(L"user32.dll");
+    if (!u32) return;
+    {
+        FARPROC sym = GetProcAddress(u32, "SetProcessDpiAwarenessContext");
+        if (sym) {
+            pfn_SetProcessDpiAwarenessContext fn = NULL;
+            memcpy(&fn, &sym, sizeof(fn));
+            /* DPI_AWARENESS_CONTEXT_SYSTEM_AWARE = (HANDLE)-2:
+               Razor-sharp native rendering on primary monitor (125%/150%/200%)
+               with smooth OS DWM scaling if dragged to a different-DPI secondary monitor. */
+            if (fn((HANDLE)(INT_PTR)-2)) return;
+        }
+        sym = GetProcAddress(u32, "SetProcessDPIAware");
+        if (sym) {
+            pfn_SetProcessDPIAware fn = NULL;
+            memcpy(&fn, &sym, sizeof(fn));
+            (void)fn();
+        }
+    }
+}
+
 void gp_win32_init_console(void) {
+    enable_dpi_awareness();
     SetConsoleOutputCP(CP_UTF8);
     SetConsoleCP(CP_UTF8);
     if (!g_etw_lock_ready) {
@@ -525,54 +904,67 @@ bool gp_win32_scan_cpu_times(gp_proc_cpu_cb cb, void *user) {
 
     if (!cb) return false;
 
-    /* Fast path: single-syscall NtQuerySystemInformation(SystemProcessInformation) -> 0 OpenProcess calls */
+    /* Fast path: single-syscall NtQuerySystemInformation with persistent reusable buffer (0 malloc/s) */
     load_nt_sysinfo_api();
-    if (g_fn_nt_q_sysinfo) {
-        ULONG cap = 262144u;
-        BYTE *buf = NULL;
+    if (g_fn_nt_q_sysinfo && g_sysinfo_lock_ok) {
         ULONG ret_len = 0;
         LONG st = -1;
         int tries;
+        bool ok = false;
 
-        for (tries = 0; tries < 4; tries++) {
-            buf = (BYTE *)malloc(cap);
-            if (!buf) break;
-            st = g_fn_nt_q_sysinfo(GP_NT_SYS_PROCESS_INFO, buf, cap, &ret_len);
+        EnterCriticalSection(&g_sysinfo_buf_lock);
+        if (!g_sysinfo_buf || g_sysinfo_buf_cap < 262144u) {
+            BYTE *nb = (BYTE *)realloc(g_sysinfo_buf, 262144u);
+            if (nb) {
+                g_sysinfo_buf = nb;
+                g_sysinfo_buf_cap = 262144u;
+            }
+        }
+        for (tries = 0; tries < 4 && g_sysinfo_buf; tries++) {
+            st = g_fn_nt_q_sysinfo(GP_NT_SYS_PROCESS_INFO, g_sysinfo_buf, g_sysinfo_buf_cap, &ret_len);
             if (st == GP_STATUS_INFO_LENGTH_MISMATCH) {
-                free(buf);
-                buf = NULL;
-                cap = (ret_len > cap) ? (ret_len + 65536u) : (cap * 2u);
-                if (cap > 16u * 1024u * 1024u) break;
+                ULONG next_cap = (ret_len > g_sysinfo_buf_cap) ? (ret_len + 65536u) : (g_sysinfo_buf_cap * 2u);
+                BYTE *nb;
+                if (next_cap > 16u * 1024u * 1024u) break;
+                nb = (BYTE *)realloc(g_sysinfo_buf, next_cap);
+                if (!nb) break;
+                g_sysinfo_buf = nb;
+                g_sysinfo_buf_cap = next_cap;
                 continue;
             }
             break;
         }
-        if (buf && st >= 0) {
+        if (g_sysinfo_buf && st >= 0) {
+            ULONG bound = (ret_len > 0u && ret_len <= g_sysinfo_buf_cap) ? ret_len : g_sysinfo_buf_cap;
             ULONG off = 0;
             for (;;) {
                 const gp_sys_proc_info_t *spi;
                 uint32_t pid;
-                if (off + sizeof(gp_sys_proc_info_t) > cap) break;
-                spi = (const gp_sys_proc_info_t *)(const void *)(buf + off);
+                if (off + sizeof(gp_sys_proc_info_t) > bound) break;
+                spi = (const gp_sys_proc_info_t *)(const void *)(g_sysinfo_buf + off);
                 pid = (uint32_t)(uintptr_t)spi->UniqueProcessId;
                 if (pid > 4u && spi->ImageName.Buffer && spi->ImageName.Length > 0) {
-                    WCHAR wname[GP_MAX_NAME_LEN];
-                    size_t wchars = (size_t)spi->ImageName.Length / sizeof(WCHAR);
-                    char name[GP_MAX_NAME_LEN];
-                    uint64_t cpu_100ns = (uint64_t)spi->KernelTime.QuadPart + (uint64_t)spi->UserTime.QuadPart;
-                    if (wchars >= GP_MAX_NAME_LEN) wchars = GP_MAX_NAME_LEN - 1u;
-                    memcpy(wname, spi->ImageName.Buffer, wchars * sizeof(WCHAR));
-                    wname[wchars] = L'\0';
-                    wide_to_utf8(wname, name, sizeof(name));
-                    cb(pid, name, cpu_100ns, user);
+                    const BYTE *name_ptr = (const BYTE *)spi->ImageName.Buffer;
+                    if (name_ptr >= g_sysinfo_buf &&
+                        (size_t)(name_ptr - g_sysinfo_buf) + spi->ImageName.Length <= (size_t)bound) {
+                        WCHAR wname[GP_MAX_NAME_LEN];
+                        size_t wchars = (size_t)spi->ImageName.Length / sizeof(WCHAR);
+                        char name[GP_MAX_NAME_LEN];
+                        uint64_t cpu_100ns = (uint64_t)spi->KernelTime.QuadPart + (uint64_t)spi->UserTime.QuadPart;
+                        if (wchars >= GP_MAX_NAME_LEN) wchars = GP_MAX_NAME_LEN - 1u;
+                        memcpy(wname, spi->ImageName.Buffer, wchars * sizeof(WCHAR));
+                        wname[wchars] = L'\0';
+                        wide_to_utf8(wname, name, sizeof(name));
+                        cb(pid, name, cpu_100ns, user);
+                    }
                 }
-                if (spi->NextEntryOffset == 0u || spi->NextEntryOffset > cap - off) break;
+                if (spi->NextEntryOffset == 0u || spi->NextEntryOffset > bound - off) break;
                 off += spi->NextEntryOffset;
             }
-            free(buf);
-            return true;
+            ok = true;
         }
-        free(buf);
+        LeaveCriticalSection(&g_sysinfo_buf_lock);
+        if (ok) return true;
     }
 
     /* Fallback path: Toolhelp32 + OpenProcess */
@@ -712,7 +1104,7 @@ void *gp_win32_dir_watch_open(const char *file_path) {
             *slash = L'\0';
         }
     } else {
-        wcscpy(wpath, L".");
+        wpath[0] = L'.'; wpath[1] = L'\0';
     }
 
     h = FindFirstChangeNotificationW(wpath, FALSE,
@@ -810,13 +1202,9 @@ bool gp_win32_throttle_pid(uint32_t pid, bool enable_ecoqos, gp_throttle_prio_t 
     if (!h) return false;
 
     orig = GetPriorityClass(h);
-    if (prio == GP_PRIO_IDLE) {
-        if (SetPriorityClass(h, IDLE_PRIORITY_CLASS)) {
-            if (out_orig_prio) *out_orig_prio = (uint32_t)orig;
-            changed = true;
-        }
-    } else if (prio == GP_PRIO_BELOW_NORMAL) {
-        if (SetPriorityClass(h, BELOW_NORMAL_PRIORITY_CLASS)) {
+    if (gp_win32_prio_should_lower((uint32_t)orig, prio)) {
+        DWORD dst_prio = (prio == GP_PRIO_IDLE) ? IDLE_PRIORITY_CLASS : BELOW_NORMAL_PRIORITY_CLASS;
+        if (SetPriorityClass(h, dst_prio)) {
             if (out_orig_prio) *out_orig_prio = (uint32_t)orig;
             changed = true;
         }
@@ -834,7 +1222,7 @@ bool gp_win32_throttle_pid(uint32_t pid, bool enable_ecoqos, gp_throttle_prio_t 
         }
     }
 
-    if (enable_mem_prio && mem_prio >= GP_MEM_PRIO_VERY_LOW && mem_prio <= GP_MEM_PRIO_NORMAL) {
+    if (enable_mem_prio && mem_prio >= GP_MEM_PRIO_VERY_LOW && mem_prio < GP_MEM_PRIO_NORMAL) {
         GP_MEMORY_PRIORITY_INFO orig_mpi;
         GP_MEMORY_PRIORITY_INFO new_mpi;
         uint32_t saved_mem = GP_MEM_PRIO_NORMAL;
@@ -844,10 +1232,13 @@ bool gp_win32_throttle_pid(uint32_t pid, bool enable_ecoqos, gp_throttle_prio_t 
             orig_mpi.MemoryPriority <= GP_MEM_PRIO_NORMAL) {
             saved_mem = (uint32_t)orig_mpi.MemoryPriority;
         }
-        new_mpi.MemoryPriority = (ULONG)mem_prio;
-        if (SetProcessInformation(h, GP_PROC_INFO_MEM_PRIORITY, &new_mpi, sizeof(new_mpi))) {
-            if (out_orig_mem_prio) *out_orig_mem_prio = saved_mem;
-            changed = true;
+        /* Only lower memory priority if current priority is strictly higher (never elevate) */
+        if (saved_mem > mem_prio) {
+            new_mpi.MemoryPriority = (ULONG)mem_prio;
+            if (SetProcessInformation(h, GP_PROC_INFO_MEM_PRIORITY, &new_mpi, sizeof(new_mpi))) {
+                if (out_orig_mem_prio) *out_orig_mem_prio = saved_mem;
+                changed = true;
+            }
         }
     }
 
@@ -862,7 +1253,9 @@ bool gp_win32_throttle_pid(uint32_t pid, bool enable_ecoqos, gp_throttle_prio_t 
                 orig_io = qv;
             }
         }
-        if (g_fn_nt_set_proc(h, GP_NT_PROCESS_IO_PRIORITY, &target_io, (ULONG)sizeof(target_io)) >= 0) {
+        /* Only lower disk I/O priority if current priority is strictly higher (never elevate) */
+        if (orig_io > target_io &&
+            g_fn_nt_set_proc(h, GP_NT_PROCESS_IO_PRIORITY, &target_io, (ULONG)sizeof(target_io)) >= 0) {
             if (out_orig_io_prio) *out_orig_io_prio = (uint32_t)orig_io;
             if (out_io_prio_applied) *out_io_prio_applied = true;
             changed = true;
@@ -891,8 +1284,11 @@ gp_restore_res_t gp_win32_restore_pid(uint32_t pid, uint32_t orig_prio, uint32_t
 
     if (expected_name && expected_name[0] != '\0') {
         char cur_name[GP_MAX_NAME_LEN];
-        if (!gp_win32_query_proc_name(pid, cur_name, sizeof(cur_name)) ||
-            !gp_str_ieq(cur_name, expected_name)) {
+        SetLastError(ERROR_SUCCESS);
+        if (!gp_win32_query_proc_name(pid, cur_name, sizeof(cur_name))) {
+            return (GetLastError() == ERROR_ACCESS_DENIED) ? GP_RESTORE_FAIL : GP_RESTORE_GONE;
+        }
+        if (!gp_str_ieq(cur_name, expected_name)) {
             return GP_RESTORE_GONE;
         }
     }
@@ -964,7 +1360,7 @@ bool gp_win32_get_active_power_guid(char *out_guid, size_t out_cap) {
 
 static bool read_power_friendly_name(const GUID *scheme, char *out_name, size_t out_cap) {
     WCHAR wbuf[128];
-    DWORD sz = sizeof(wbuf);
+    DWORD sz = (DWORD)sizeof(wbuf);
     if (!scheme || !out_name || out_cap == 0) return false;
     if (PowerReadFriendlyName(NULL, scheme, NULL, NULL, (UCHAR *)wbuf, &sz) != ERROR_SUCCESS) {
         return false;
@@ -989,7 +1385,7 @@ static bool find_power_scheme_by_name(const char *target_name, GUID *out_guid) {
     ULONG idx = 0;
     for (;;) {
         GUID g;
-        DWORD sz = sizeof(g);
+        DWORD sz = (DWORD)sizeof(g);
         DWORD rc = PowerEnumerate(NULL, NULL, NULL, ACCESS_SCHEME, idx++, (UCHAR *)&g, &sz);
         if (rc == ERROR_NO_MORE_ITEMS) break;
         if (rc == ERROR_SUCCESS) {
@@ -1044,13 +1440,16 @@ bool gp_win32_activate_game_power(const gp_config_t *cfg, char *out_prev_guid, s
 
     if (!have_target) return false;
 
-    PowerWriteACValueIndex(NULL, &target, &k_sub_processor, &k_set_proc_min, 100);
     PowerWriteACValueIndex(NULL, &target, &k_sub_processor, &k_set_proc_max, 100);
+    PowerWriteACValueIndex(NULL, &target, &k_sub_processor, &k_set_perf_epp, 0);
     if (cfg->extreme_power_tweaks) {
+        PowerWriteACValueIndex(NULL, &target, &k_sub_processor, &k_set_proc_min, 100);
         PowerWriteACValueIndex(NULL, &target, &k_sub_processor, &k_set_core_park_min, 100);
         PowerWriteACValueIndex(NULL, &target, &k_sub_pcie, &k_set_pcie_aspm, 0);
         PowerWriteACValueIndex(NULL, &target, &k_sub_usb, &k_set_usb_suspend, 0);
     } else {
+        /* Keep idle frequency scaling enabled (min=5%) so laptops don't waste thermal/power headroom */
+        PowerWriteACValueIndex(NULL, &target, &k_sub_processor, &k_set_proc_min, 5);
         PowerWriteACValueIndex(NULL, &target, &k_sub_processor, &k_set_core_park_min, 50);
         PowerWriteACValueIndex(NULL, &target, &k_sub_pcie, &k_set_pcie_aspm, 1);
         PowerWriteACValueIndex(NULL, &target, &k_sub_usb, &k_set_usb_suspend, 1);
@@ -1205,6 +1604,46 @@ static bool lookup_proc_name_toolhelp(uint32_t target_pid, char *out_name, size_
     return found;
 }
 
+static bool tdh_read_image_basename(PEVENT_RECORD ev, char *out_name, size_t out_cap) {
+    PROPERTY_DATA_DESCRIPTOR desc;
+    ULONG sz = 0;
+    BYTE *buf;
+    char full_u8[GP_MAX_PATH_UTF8] = "";
+    const char *base;
+
+    if (!ev || !out_name || out_cap == 0) return false;
+    out_name[0] = '\0';
+    load_tdh_api();
+    if (!g_fn_tdh_get_prop_sz || !g_fn_tdh_get_prop) return false;
+
+    desc.PropertyName = (ULONGLONG)(uintptr_t)L"ImageName";
+    desc.ArrayIndex   = 0xFFFFFFFFu;
+    desc.Reserved     = 0u;
+    if (g_fn_tdh_get_prop_sz(ev, 0u, NULL, 1u, &desc, &sz) != ERROR_SUCCESS || sz < 2u || sz > 2048u) {
+        return false;
+    }
+    buf = (BYTE *)calloc(1u, (size_t)sz + 4u);
+    if (!buf) return false;
+    if (g_fn_tdh_get_prop(ev, 0u, NULL, 1u, &desc, sz, buf) != ERROR_SUCCESS) {
+        free(buf);
+        return false;
+    }
+    /* Kernel-Process ImageName is UTF-16LE (win:UnicodeString); handle ANSI defensively too */
+    if (sz >= 4u && buf[1] == 0u && buf[0] != 0u) {
+        wide_to_utf8((const WCHAR *)(const void *)buf, full_u8, sizeof(full_u8));
+    } else {
+        size_t clen = ((size_t)sz < sizeof(full_u8) - 1u) ? (size_t)sz : (sizeof(full_u8) - 1u);
+        memcpy(full_u8, buf, clen);
+        full_u8[clen] = '\0';
+    }
+    free(buf);
+
+    base = gp_basename(full_u8);
+    if (base[0] == '\0') return false;
+    snprintf(out_name, out_cap, "%s", base);
+    return out_name[0] != '\0';
+}
+
 static VOID WINAPI etw_record_cb(PEVENT_RECORD ev) {
     const gp_monitor_callbacks_t *cbs;
     USHORT eid;
@@ -1224,8 +1663,12 @@ static VOID WINAPI etw_record_cb(PEVENT_RECORD ev) {
             char name[GP_MAX_NAME_LEN];
             bool got_name = gp_win32_query_proc_name(pid, name, sizeof(name));
             if (!got_name && GetLastError() == ERROR_ACCESS_DENIED) {
-                /* Only fall back to Toolhelp32 when blocked by anti-cheat / PPL (skip short-lived exited PIDs) */
-                got_name = lookup_proc_name_toolhelp(pid, name, sizeof(name));
+                /* Blocked by anti-cheat / PPL: read ImageName straight from kernel ETW payload
+                   (zero OpenProcess, zero Toolhelp32 snapshot); fall back to Toolhelp32 only if needed. */
+                got_name = tdh_read_image_basename(ev, name, sizeof(name));
+                if (!got_name) {
+                    got_name = lookup_proc_name_toolhelp(pid, name, sizeof(name));
+                }
             }
             if (got_name) {
                 cbs->on_start(pid, name, cbs->user);
@@ -1234,13 +1677,41 @@ static VOID WINAPI etw_record_cb(PEVENT_RECORD ev) {
             cbs->on_stop(pid, cbs->user);
         }
     } else if (memcmp(&ev->EventHeader.ProviderId, &k_guid_dxgi, sizeof(GUID)) == 0) {
-        /* DXGI Present_Start (42) / PresentMultiplaneOverlay_Start (55) */
+        /* DXGI Present_Start (42) / PresentMultiplaneOverlay_Start (55):
+           1. Fast PID filter drops all non-game DXGI events immediately.
+           2. Cached (EventId, Version, PtrSize) layout reads Flags & pSwapchain via direct memcpy (0 TDH calls/frame). */
         if ((eid == 42u || eid == 55u) && cbs->on_present && g_qpc_freq > 0) {
             uint32_t pid = (uint32_t)ev->EventHeader.ProcessId;
             uint64_t ts  = (uint64_t)ev->EventHeader.TimeStamp.QuadPart;
-            if (pid != 0 && ts != 0) {
-                cbs->on_present(pid, ts, g_qpc_freq, cbs->user);
+            uint64_t swapchain_ptr = 0ULL;
+            uint64_t flags_val = 0ULL;
+            const gp_dxgi_layout_slot_t *lay;
+
+            if (pid == 0u || ts == 0ULL || !is_fast_tracked_game_pid(pid)) {
+                return;
             }
+            lay = get_or_resolve_dxgi_layout(ev);
+            if (lay && lay->fast_valid && ev->UserData) {
+                const BYTE *ud = (const BYTE *)ev->UserData;
+                if (lay->has_flags &&
+                    read_u64_from_userdata(ud, ev->UserDataLength, lay->flags_offset, lay->flags_size, &flags_val) &&
+                    ((uint32_t)flags_val & GP_DXGI_PRESENT_TEST) != 0u) {
+                    return;
+                }
+                if (lay->has_swap) {
+                    (void)read_u64_from_userdata(ud, ev->UserDataLength, lay->swap_offset, lay->swap_size, &swapchain_ptr);
+                }
+            } else {
+                load_tdh_api();
+                if (tdh_read_u64_prop(ev, L"Flags", &flags_val) &&
+                    ((uint32_t)flags_val & GP_DXGI_PRESENT_TEST) != 0u) {
+                    return;
+                }
+                if (!tdh_read_u64_prop(ev, L"pIDXGISwapChain", &swapchain_ptr)) {
+                    (void)tdh_read_u64_prop(ev, L"pSwapchain", &swapchain_ptr);
+                }
+            }
+            cbs->on_present(pid, swapchain_ptr, ts, g_qpc_freq, cbs->user);
         }
     }
 }
@@ -1419,14 +1890,15 @@ int gp_win32_run_monitor(const gp_config_t *cfg, const gp_monitor_callbacks_t *c
     if (!g_stop_event) g_stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
 
     stop_etw_session_now();
+    g_dxgi_layout_count = 0u;
 
     memset(&props, 0, sizeof(props));
     props.props.Wnode.BufferSize = (ULONG)sizeof(props);
     props.props.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
     props.props.Wnode.ClientContext = 1;
-    props.props.BufferSize = 64;     /* 64 KB buffers prevent DXGI drops at 300-500 FPS */
-    props.props.MinimumBuffers = 4;
-    props.props.MaximumBuffers = 16;
+    props.props.BufferSize = 128;    /* 128 KB buffers prevent DXGI drops at 500+ FPS */
+    props.props.MinimumBuffers = 8;
+    props.props.MaximumBuffers = 32;
     props.props.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
     props.props.FlushTimer = 1;      /* 1s max flush: eliminates 10-30s idle buffer stall */
     props.props.LoggerNameOffset = (ULONG)offsetof(gp_etw_props_t, name);
@@ -1658,6 +2130,61 @@ static bool get_schtasks_path(WCHAR *out_path, size_t cap) {
     return true;
 }
 
+#define GP_HKCU_RUN_KEY  L"Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+#define GP_HKCU_RUN_NAME L"GamePulse"
+
+static bool reg_is_autostart_installed(void) {
+    HKEY hkey = NULL;
+    DWORD type = 0, cb = 0;
+    LONG rc;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, GP_HKCU_RUN_KEY, 0, KEY_QUERY_VALUE, &hkey) != ERROR_SUCCESS) {
+        return false;
+    }
+    rc = RegQueryValueExW(hkey, GP_HKCU_RUN_NAME, NULL, &type, NULL, &cb);
+    RegCloseKey(hkey);
+    return rc == ERROR_SUCCESS && type == REG_SZ && cb > sizeof(WCHAR);
+}
+
+static bool reg_install_autostart(const char *exe_path) {
+    HKEY hkey = NULL;
+    WCHAR wexe[1024];
+    WCHAR wval[1080];
+    LONG rc;
+    if (!exe_path || exe_path[0] == '\0') return false;
+    if (MultiByteToWideChar(CP_UTF8, 0, exe_path, -1, wexe, 1024) <= 0) return false;
+    _snwprintf(wval, 1080, L"\"%ls\" --tray", wexe);
+    wval[1079] = L'\0';
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, GP_HKCU_RUN_KEY, 0, NULL, 0,
+                        KEY_SET_VALUE, NULL, &hkey, NULL) != ERROR_SUCCESS) {
+        return false;
+    }
+    rc = RegSetValueExW(hkey, GP_HKCU_RUN_NAME, 0, REG_SZ,
+                        (const BYTE *)wval, (DWORD)((wcslen(wval) + 1) * sizeof(WCHAR)));
+    RegCloseKey(hkey);
+    return rc == ERROR_SUCCESS;
+}
+
+static bool reg_uninstall_autostart(void) {
+    HKEY hkey = NULL;
+    LONG rc;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, GP_HKCU_RUN_KEY, 0, KEY_SET_VALUE, &hkey) != ERROR_SUCCESS) {
+        return true;
+    }
+    rc = RegDeleteValueW(hkey, GP_HKCU_RUN_NAME);
+    RegCloseKey(hkey);
+    return rc == ERROR_SUCCESS || rc == ERROR_FILE_NOT_FOUND;
+}
+
+static bool task_is_autostart_installed(void) {
+    WCHAR schtasks[MAX_PATH];
+    WCHAR cmd[512];
+    DWORD ec = 1;
+    if (!get_schtasks_path(schtasks, MAX_PATH)) return false;
+    _snwprintf(cmd, 512, L"\"%ls\" /Query /TN \"GamePulse_AutoStart\"", schtasks);
+    cmd[511] = L'\0';
+    return run_process_quiet_w(schtasks, cmd, 5000, &ec) && (ec == 0);
+}
+
 bool gp_win32_install_autostart(bool highest_privileges) {
     char exe_path[GP_MAX_PATH_UTF8];
     char exe_dir[GP_MAX_PATH_UTF8];
@@ -1669,85 +2196,87 @@ bool gp_win32_install_autostart(bool highest_privileges) {
     FILE *fp;
     size_t xlen;
     DWORD ec = 1;
-    bool ok;
+    bool ok = false;
 
     if (!gp_win32_get_exe_path(exe_path, sizeof(exe_path))) return false;
     if (!gp_win32_get_exe_dir(exe_dir, sizeof(exe_dir))) return false;
-    if (!get_schtasks_path(schtasks, MAX_PATH)) return false;
 
-    xlen = gp_format_autostart_xml(exe_path, exe_dir, highest_privileges, xml_buf, sizeof(xml_buf));
-    if (xlen == 0) return false;
-
-    if (GetTempPathW(MAX_PATH, temp_dir) == 0) return false;
-    _snwprintf(xml_path, MAX_PATH, L"%lsGamePulse_AutoStart_%lu.xml", temp_dir, (unsigned long)GetCurrentProcessId());
-    xml_path[MAX_PATH - 1] = L'\0';
-
-    {
-        int wlen = MultiByteToWideChar(CP_UTF8, 0, xml_buf, (int)xlen, NULL, 0);
-        WCHAR *wxml;
-        if (wlen <= 0) return false;
-        wxml = (WCHAR *)malloc((size_t)wlen * sizeof(WCHAR));
-        if (!wxml) return false;
-        MultiByteToWideChar(CP_UTF8, 0, xml_buf, (int)xlen, wxml, wlen);
-
-        fp = _wfopen(xml_path, L"wb");
-        if (!fp) {
-            free(wxml);
-            return false;
-        }
-        {
-            static const unsigned char utf16le_bom[2] = { 0xFF, 0xFE };
-            ok = (fwrite(utf16le_bom, 1, 2, fp) == 2) &&
-                 (fwrite(wxml, sizeof(WCHAR), (size_t)wlen, fp) == (size_t)wlen);
-        }
-        fclose(fp);
-        free(wxml);
-    }
-    if (!ok) {
-        DeleteFileW(xml_path);
-        return false;
-    }
-
-    {
-        char err_log[512] = "";
-        _snwprintf(cmd, 1024, L"\"%ls\" /Create /F /TN \"GamePulse_AutoStart\" /XML \"%ls\"", schtasks, xml_path);
-        cmd[1023] = L'\0';
-        ok = run_process_capture_w(schtasks, cmd, 10000, &ec, err_log, sizeof(err_log)) && (ec == 0);
-        if (!ok) {
-            fprintf(stderr, "[AutoStart][Detail] schtasks /Create failed (rc=%lu)%s%s\n",
-                    (unsigned long)ec, err_log[0] ? ": " : "", err_log);
+    if (get_schtasks_path(schtasks, MAX_PATH)) {
+        xlen = gp_format_autostart_xml(exe_path, exe_dir, highest_privileges, xml_buf, sizeof(xml_buf));
+        if (xlen > 0 && GetTempPathW(MAX_PATH, temp_dir) > 0) {
+            int wlen = MultiByteToWideChar(CP_UTF8, 0, xml_buf, (int)xlen, NULL, 0);
+            WCHAR *wxml = (wlen > 0) ? (WCHAR *)malloc((size_t)wlen * sizeof(WCHAR)) : NULL;
+            _snwprintf(xml_path, MAX_PATH, L"%lsGamePulse_AutoStart_%lu.xml", temp_dir, (unsigned long)GetCurrentProcessId());
+            xml_path[MAX_PATH - 1] = L'\0';
+            if (wxml) {
+                MultiByteToWideChar(CP_UTF8, 0, xml_buf, (int)xlen, wxml, wlen);
+                fp = _wfopen(xml_path, L"wb");
+                if (fp) {
+                    static const unsigned char utf16le_bom[2] = { 0xFF, 0xFE };
+                    ok = (fwrite(utf16le_bom, 1, 2, fp) == 2) &&
+                         (fwrite(wxml, sizeof(WCHAR), (size_t)wlen, fp) == (size_t)wlen);
+                    fclose(fp);
+                }
+                free(wxml);
+                if (ok) {
+                    char err_log[512] = "";
+                    _snwprintf(cmd, 1024, L"\"%ls\" /Create /F /TN \"GamePulse_AutoStart\" /XML \"%ls\"", schtasks, xml_path);
+                    cmd[1023] = L'\0';
+                    ok = run_process_capture_w(schtasks, cmd, 10000, &ec, err_log, sizeof(err_log)) && (ec == 0);
+                    if (!ok && highest_privileges) {
+                        fprintf(stderr, "[AutoStart][Detail] schtasks /Create failed (rc=%lu)%s%s\n",
+                                (unsigned long)ec, err_log[0] ? ": " : "", err_log);
+                    }
+                }
+                DeleteFileW(xml_path);
+            }
         }
     }
-    DeleteFileW(xml_path);
-    return ok;
+
+    if (ok) {
+        /* Remove HKCU Run fallback if Task Scheduler succeeded to prevent double-launch */
+        (void)reg_uninstall_autostart();
+        return true;
+    }
+
+    /* Standard user fallback when local policy blocks Task Scheduler creation */
+    if (!highest_privileges) {
+        if (reg_install_autostart(exe_path)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool gp_win32_uninstall_autostart(void) {
-    WCHAR schtasks[MAX_PATH];
-    WCHAR cmd[512];
-    DWORD ec = 1;
-    if (!get_schtasks_path(schtasks, MAX_PATH)) return false;
-    {
+    bool task_ok = true;
+    bool reg_ok = reg_uninstall_autostart();
+
+    if (task_is_autostart_installed()) {
+        WCHAR schtasks[MAX_PATH];
+        WCHAR cmd[512];
+        DWORD ec = 1;
         char err_log[512] = "";
+        if (!get_schtasks_path(schtasks, MAX_PATH)) return false;
         _snwprintf(cmd, 512, L"\"%ls\" /Delete /F /TN \"GamePulse_AutoStart\"", schtasks);
         cmd[511] = L'\0';
-        if (run_process_capture_w(schtasks, cmd, 10000, &ec, err_log, sizeof(err_log)) && ec == 0) {
-            return true;
+        task_ok = run_process_capture_w(schtasks, cmd, 10000, &ec, err_log, sizeof(err_log)) && (ec == 0);
+        if (!task_ok) {
+            fprintf(stderr, "[AutoStart][Detail] schtasks /Delete failed (rc=%lu)%s%s\n",
+                    (unsigned long)ec, err_log[0] ? ": " : "", err_log);
         }
-        fprintf(stderr, "[AutoStart][Detail] schtasks /Delete failed (rc=%lu)%s%s\n",
-                (unsigned long)ec, err_log[0] ? ": " : "", err_log);
-        return false;
     }
+    return task_ok && reg_ok;
+}
+
+int gp_win32_autostart_mode(void) {
+    if (task_is_autostart_installed()) return 1;
+    if (reg_is_autostart_installed()) return 2;
+    return 0;
 }
 
 bool gp_win32_is_autostart_installed(void) {
-    WCHAR schtasks[MAX_PATH];
-    WCHAR cmd[512];
-    DWORD ec = 1;
-    if (!get_schtasks_path(schtasks, MAX_PATH)) return false;
-    _snwprintf(cmd, 512, L"\"%ls\" /Query /TN \"GamePulse_AutoStart\"", schtasks);
-    cmd[511] = L'\0';
-    return run_process_quiet_w(schtasks, cmd, 5000, &ec) && (ec == 0);
+    return gp_win32_autostart_mode() != 0;
 }
 
 bool gp_win32_save_session_report(const char *game_name, const char *json_text,
@@ -1789,7 +2318,7 @@ bool gp_win32_save_session_report(const char *game_name, const char *json_text,
             }
         }
     }
-    if (j == 0) { strcpy(safe_game, "game"); } else { safe_game[j] = '\0'; }
+    if (j == 0) { snprintf(safe_game, sizeof(safe_game), "game"); } else { safe_game[j] = '\0'; }
 
     GetLocalTime(&st);
     {
@@ -1949,5 +2478,376 @@ void gp_win32_open_file_in_editor(const char *utf8_path) {
 
 void gp_win32_hide_console(void) {
     HWND hwnd = GetConsoleWindow();
-    if (hwnd) ShowWindow(hwnd, SW_HIDE);
+    DWORD pids[4];
+    DWORD n;
+    if (!hwnd) return;
+    /* Only hide the console if it was created exclusively for GamePulse
+       (e.g., double-clicked in Explorer or launched via Task Scheduler).
+       Never hide a shared CMD / PowerShell / Terminal window. */
+    n = GetConsoleProcessList(pids, 4);
+    if (n <= 1u) {
+        ShowWindow(hwnd, SW_HIDE);
+    }
+}
+
+
+bool gp_win32_query_proc_full_path(uint32_t pid, char *out_path, size_t out_cap) {
+    HANDLE h;
+    WCHAR wpath[1024];
+    DWORD sz = 1024;
+    if (!out_path || out_cap == 0 || pid == 0u) return false;
+    out_path[0] = '\0';
+    h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
+    if (!h) return false;
+    if (!QueryFullProcessImageNameW(h, 0, wpath, &sz)) {
+        CloseHandle(h);
+        return false;
+    }
+    CloseHandle(h);
+    wide_to_utf8(wpath, out_path, out_cap);
+    return out_path[0] != '\0';
+}
+
+bool gp_win32_enum_processes_ex(gp_proc_enum_ex_cb cb, void *user) {
+    HANDLE snap;
+    PROCESSENTRY32W pe;
+    if (!cb) return false;
+    snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return false;
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            uint32_t pid = (uint32_t)pe.th32ProcessID;
+            char name[GP_MAX_NAME_LEN];
+            char fpath[GP_MAX_PATH_UTF8] = "";
+            wide_to_utf8(pe.szExeFile, name, sizeof(name));
+            if (pid > 4u) {
+                (void)gp_win32_query_proc_full_path(pid, fpath, sizeof(fpath));
+            }
+            cb(pid, name, fpath, user);
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return true;
+}
+
+typedef struct {
+    gp_report_file_t rec;
+    uint64_t mtime;
+} rep_sort_item_t;
+
+static int cmp_rep_desc(const void *pa, const void *pb) {
+    const rep_sort_item_t *a = (const rep_sort_item_t *)pa;
+    const rep_sort_item_t *b = (const rep_sort_item_t *)pb;
+    if (a->mtime < b->mtime) return 1;
+    if (a->mtime > b->mtime) return -1;
+    return 0;
+}
+
+size_t gp_win32_list_json_reports(gp_report_file_t *out_list, size_t max_items) {
+    WCHAR local_app[MAX_PATH];
+    WCHAR rep_dir[MAX_PATH + 32];
+    WCHAR query[MAX_PATH + 64];
+    WIN32_FIND_DATAW fd;
+    HANDLE hf;
+    rep_sort_item_t *items;
+    size_t cap_items = 256u;
+    size_t cnt = 0u, i, out_n;
+
+    if (!out_list || max_items == 0u) return 0u;
+    if (GetEnvironmentVariableW(L"LOCALAPPDATA", local_app, MAX_PATH) == 0) return 0u;
+    _snwprintf(rep_dir, MAX_PATH + 32, L"%ls\\GamePulse\\reports", local_app);
+    rep_dir[MAX_PATH + 31] = L'\0';
+    _snwprintf(query, MAX_PATH + 64, L"%ls\\*.json", rep_dir);
+    query[MAX_PATH + 63] = L'\0';
+
+    hf = FindFirstFileW(query, &fd);
+    if (hf == INVALID_HANDLE_VALUE) return 0u;
+
+    items = (rep_sort_item_t *)calloc(cap_items, sizeof(rep_sort_item_t));
+    if (!items) {
+        FindClose(hf);
+        return 0u;
+    }
+
+    do {
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
+        if (cnt >= cap_items) break;
+        {
+            ULARGE_INTEGER ui;
+            FILETIME lft;
+            SYSTEMTIME st;
+            WCHAR full_j[MAX_PATH * 2];
+            WCHAR full_h[MAX_PATH * 2];
+            size_t flen;
+
+            ui.LowPart = fd.ftLastWriteTime.dwLowDateTime;
+            ui.HighPart = fd.ftLastWriteTime.dwHighDateTime;
+            items[cnt].mtime = (uint64_t)ui.QuadPart;
+
+            _snwprintf(full_j, MAX_PATH * 2, L"%ls\\%ls", rep_dir, fd.cFileName);
+            full_j[MAX_PATH * 2 - 1] = L'\0';
+            wide_to_utf8(full_j, items[cnt].rec.json_path, sizeof(items[cnt].rec.json_path));
+
+            wcsncpy(full_h, full_j, (MAX_PATH * 2) - 1);
+            full_h[(MAX_PATH * 2) - 1] = L'\0';
+            flen = wcslen(full_h);
+            if (flen > 5u) {
+                _snwprintf(full_h + flen - 5u, 6u, L".html");
+                if (GetFileAttributesW(full_h) != INVALID_FILE_ATTRIBUTES) {
+                    wide_to_utf8(full_h, items[cnt].rec.html_path, sizeof(items[cnt].rec.html_path));
+                    items[cnt].rec.has_html = true;
+                }
+            }
+
+            if (FileTimeToLocalFileTime(&fd.ftLastWriteTime, &lft) &&
+                FileTimeToSystemTime(&lft, &st)) {
+                snprintf(items[cnt].rec.date_str, sizeof(items[cnt].rec.date_str),
+                         "%02u-%02u %02u:%02u",
+                         (unsigned)st.wMonth, (unsigned)st.wDay,
+                         (unsigned)st.wHour, (unsigned)st.wMinute);
+            } else {
+                snprintf(items[cnt].rec.date_str, sizeof(items[cnt].rec.date_str), "--");
+            }
+            cnt++;
+        }
+    } while (FindNextFileW(hf, &fd));
+    FindClose(hf);
+
+    if (cnt > 1u) {
+        qsort(items, cnt, sizeof(items[0]), cmp_rep_desc);
+    }
+    out_n = (cnt < max_items) ? cnt : max_items;
+    for (i = 0; i < out_n; i++) {
+        out_list[i] = items[i].rec;
+    }
+    free(items);
+    return out_n;
+}
+
+void gp_win32_open_path(const char *utf8_path) {
+    WCHAR wpath[1024];
+    if (!utf8_path || utf8_path[0] == '\0') return;
+    if (MultiByteToWideChar(CP_UTF8, 0, utf8_path, -1, wpath, 1024) > 0) {
+        ShellExecuteW(NULL, L"open", wpath, NULL, NULL, SW_SHOWNORMAL);
+    }
+}
+
+bool gp_win32_copy_text_to_clipboard(void *hwnd_owner, const char *utf8_text) {
+    int wlen;
+    HGLOBAL hmem;
+    WCHAR *dst;
+    if (!utf8_text || utf8_text[0] == '\0') return false;
+    wlen = MultiByteToWideChar(CP_UTF8, 0, utf8_text, -1, NULL, 0);
+    if (wlen <= 0) return false;
+    hmem = GlobalAlloc(GMEM_MOVEABLE, (size_t)wlen * sizeof(WCHAR));
+    if (!hmem) return false;
+    dst = (WCHAR *)GlobalLock(hmem);
+    if (!dst) {
+        GlobalFree(hmem);
+        return false;
+    }
+    MultiByteToWideChar(CP_UTF8, 0, utf8_text, -1, dst, wlen);
+    GlobalUnlock(hmem);
+    if (!OpenClipboard((HWND)hwnd_owner)) {
+        GlobalFree(hmem);
+        return false;
+    }
+    EmptyClipboard();
+    if (!SetClipboardData(CF_UNICODETEXT, hmem)) {
+        CloseClipboard();
+        GlobalFree(hmem);
+        return false;
+    }
+    CloseClipboard();
+    return true;
+}
+
+static void find_best_exe_in_dir_w(const WCHAR *dir_w, int depth,
+                                   char *best_exe, size_t exe_cap,
+                                   char *best_full, size_t full_cap,
+                                   uint64_t *best_size) {
+    WCHAR query[1024];
+    WIN32_FIND_DATAW fd;
+    HANDLE hf;
+    if (!dir_w || depth > 3) return;
+    _snwprintf(query, 1024, L"%ls\\*", dir_w);
+    query[1023] = L'\0';
+    hf = FindFirstFileW(query, &fd);
+    if (hf == INVALID_HANDLE_VALUE) return;
+
+    do {
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            if (depth < 3) {
+                char dname[128];
+                wide_to_utf8(fd.cFileName, dname, sizeof(dname));
+                /* Only recurse into common game binary folders to stay super fast (<15ms) */
+                if (gp_str_ieq(dname, "game") || gp_str_ieq(dname, "bin") ||
+                    gp_str_ieq(dname, "win64") || gp_str_ieq(dname, "x64") ||
+                    gp_str_ieq(dname, "binaries") || gp_str_ieq(dname, "shipping") ||
+                    gp_str_ieq(dname, "retail") || gp_str_ieq(dname, "release") ||
+                    depth == 0) {
+                    WCHAR sub[1024];
+                    _snwprintf(sub, 1024, L"%ls\\%ls", dir_w, fd.cFileName);
+                    sub[1023] = L'\0';
+                    find_best_exe_in_dir_w(sub, depth + 1, best_exe, exe_cap, best_full, full_cap, best_size);
+                }
+            }
+        } else {
+            size_t nl = wcslen(fd.cFileName);
+            if (nl > 4u && _wcsicmp(fd.cFileName + nl - 4u, L".exe") == 0) {
+                char ename[GP_MAX_NAME_LEN];
+                uint64_t fsz = ((uint64_t)fd.nFileSizeHigh << 32) | (uint64_t)fd.nFileSizeLow;
+                wide_to_utf8(fd.cFileName, ename, sizeof(ename));
+                if (!gp_is_non_game_helper_exe(ename) && fsz > *best_size) {
+                    WCHAR full_w[1024];
+                    *best_size = fsz;
+                    snprintf(best_exe, exe_cap, "%s", ename);
+                    _snwprintf(full_w, 1024, L"%ls\\%ls", dir_w, fd.cFileName);
+                    full_w[1023] = L'\0';
+                    wide_to_utf8(full_w, best_full, full_cap);
+                }
+            }
+        }
+    } while (FindNextFileW(hf, &fd));
+    FindClose(hf);
+}
+
+static bool query_steam_root_utf8(char *out_root, size_t cap) {
+    HKEY hkey = NULL;
+    WCHAR wval[1024];
+    DWORD sz, type;
+    if (!out_root || cap == 0) return false;
+    out_root[0] = '\0';
+
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam", 0, KEY_QUERY_VALUE, &hkey) == ERROR_SUCCESS) {
+        sz = (DWORD)sizeof(wval);
+        if (RegQueryValueExW(hkey, L"SteamPath", NULL, &type, (LPBYTE)wval, &sz) == ERROR_SUCCESS &&
+            type == REG_SZ && wval[0] != L'\0') {
+            size_t k, rlen;
+            RegCloseKey(hkey);
+            wide_to_utf8(wval, out_root, cap);
+            for (k = 0; out_root[k] != '\0'; k++) {
+                if (out_root[k] == '/') out_root[k] = '\\';
+            }
+            rlen = strlen(out_root);
+            while (rlen > 3u && out_root[rlen - 1u] == '\\') out_root[--rlen] = '\0';
+            return true;
+        }
+        RegCloseKey(hkey);
+    }
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\WOW6432Node\\Valve\\Steam", 0, KEY_QUERY_VALUE, &hkey) == ERROR_SUCCESS) {
+        sz = (DWORD)sizeof(wval);
+        if (RegQueryValueExW(hkey, L"InstallPath", NULL, &type, (LPBYTE)wval, &sz) == ERROR_SUCCESS &&
+            type == REG_SZ && wval[0] != L'\0') {
+            size_t k, rlen;
+            RegCloseKey(hkey);
+            wide_to_utf8(wval, out_root, cap);
+            for (k = 0; out_root[k] != '\0'; k++) {
+                if (out_root[k] == '/') out_root[k] = '\\';
+            }
+            rlen = strlen(out_root);
+            while (rlen > 3u && out_root[rlen - 1u] == '\\') out_root[--rlen] = '\0';
+            return true;
+        }
+        RegCloseKey(hkey);
+    }
+    if (GetFileAttributesW(L"C:\\Program Files (x86)\\Steam\\steamapps") != INVALID_FILE_ATTRIBUTES) {
+        snprintf(out_root, cap, "C:\\Program Files (x86)\\Steam");
+        return true;
+    }
+    return false;
+}
+
+size_t gp_win32_scan_steam_games(gp_steam_game_t *out_games, size_t max_games) {
+    char steam_root[GP_MAX_PATH_UTF8];
+    char vdf_path[GP_MAX_PATH_UTF8];
+    char (*lib_paths)[GP_MAX_PATH_UTF8];
+    size_t lib_count = 0u;
+    size_t found = 0u;
+    size_t li;
+
+    if (!out_games || max_games == 0u) return 0u;
+    if (!query_steam_root_utf8(steam_root, sizeof(steam_root))) return 0u;
+
+    lib_paths = (char (*)[GP_MAX_PATH_UTF8])calloc(16u, GP_MAX_PATH_UTF8);
+    if (!lib_paths) return 0u;
+
+    snprintf(vdf_path, sizeof(vdf_path), "%s\\steamapps\\libraryfolders.vdf", steam_root);
+    {
+        char *vdf_txt = NULL;
+        if (gp_win32_read_text_file(vdf_path, &vdf_txt) && vdf_txt) {
+            lib_count = gp_parse_steam_library_paths(vdf_txt, lib_paths, 16u);
+            free(vdf_txt);
+        }
+    }
+    if (lib_count == 0u) {
+        snprintf(lib_paths[0], GP_MAX_PATH_UTF8, "%s", steam_root);
+        lib_count = 1u;
+    }
+
+    for (li = 0; li < lib_count && found < max_games; li++) {
+        WCHAR lib_w[1024];
+        WCHAR acf_q[1024];
+        WIN32_FIND_DATAW fd;
+        HANDLE hf;
+        if (MultiByteToWideChar(CP_UTF8, 0, lib_paths[li], -1, lib_w, 1024) <= 0) continue;
+        _snwprintf(acf_q, 1024, L"%ls\\steamapps\\appmanifest_*.acf", lib_w);
+        acf_q[1023] = L'\0';
+        hf = FindFirstFileW(acf_q, &fd);
+        if (hf == INVALID_HANDLE_VALUE) continue;
+
+        do {
+            WCHAR acf_w[1024];
+            char acf_u8[GP_MAX_PATH_UTF8];
+            char *acf_txt = NULL;
+            char disp_name[96] = "";
+            char install_dir[160] = "";
+            uint32_t appid = 0u;
+
+            if (found >= max_games) break;
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
+            _snwprintf(acf_w, 1024, L"%ls\\steamapps\\%ls", lib_w, fd.cFileName);
+            acf_w[1023] = L'\0';
+            wide_to_utf8(acf_w, acf_u8, sizeof(acf_u8));
+            if (!gp_win32_read_text_file(acf_u8, &acf_txt) || !acf_txt) continue;
+
+            if (gp_parse_steam_acf_meta(acf_txt, disp_name, sizeof(disp_name),
+                                        install_dir, sizeof(install_dir), &appid) &&
+                !gp_is_steam_non_game_appid(appid) && install_dir[0] != '\0') {
+                WCHAR idir_w[256];
+                WCHAR game_dir_w[1024];
+                char best_exe[GP_MAX_NAME_LEN] = "";
+                char best_full[GP_MAX_PATH_UTF8] = "";
+                uint64_t best_sz = 0ULL;
+
+                if (MultiByteToWideChar(CP_UTF8, 0, install_dir, -1, idir_w, 256) > 0) {
+                    _snwprintf(game_dir_w, 1024, L"%ls\\steamapps\\common\\%ls", lib_w, idir_w);
+                    game_dir_w[1023] = L'\0';
+                    find_best_exe_in_dir_w(game_dir_w, 0, best_exe, sizeof(best_exe),
+                                           best_full, sizeof(best_full), &best_sz);
+                    if (best_exe[0] != '\0') {
+                        bool dup = false;
+                        size_t k;
+                        for (k = 0; k < found; k++) {
+                            if (gp_str_ieq(out_games[k].exe_name, best_exe)) { dup = true; break; }
+                        }
+                        if (!dup) {
+                            snprintf(out_games[found].exe_name, GP_MAX_NAME_LEN, "%s", best_exe);
+                            snprintf(out_games[found].display_name, sizeof(out_games[found].display_name),
+                                     "%s", disp_name[0] ? disp_name : install_dir);
+                            snprintf(out_games[found].full_path, GP_MAX_PATH_UTF8, "%s", best_full);
+                            found++;
+                        }
+                    }
+                }
+            }
+            free(acf_txt);
+        } while (FindNextFileW(hf, &fd));
+        FindClose(hf);
+    }
+
+    free(lib_paths);
+    return found;
 }

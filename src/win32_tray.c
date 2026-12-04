@@ -16,11 +16,16 @@
 
 #define GP_WM_TRAY       (WM_APP + 101)
 #define GP_WM_UPDATE_TIP (WM_APP + 102)
+#define GP_WM_SHOW_MAIN  (WM_APP + 103)
 #define GP_TRAY_UID      1u
 
 #define IDM_STATUS       1001
-#define IDM_PAUSE        1002
+#define IDM_OPEN_MAIN    1008
+#define IDM_MANAGE_APPS  1009
+#define IDM_REPORTS_TAB  1010
 #define IDM_SETTINGS     1006
+#define IDM_LOG_TAB      1011
+#define IDM_PAUSE        1002
 #define IDM_OPEN_CFG     1003
 #define IDM_OPEN_REPORTS 1004
 #define IDM_OPEN_HTML    1007
@@ -34,24 +39,34 @@ static HWND   g_tray_hwnd   = NULL;
 static UINT   g_wm_taskbar_created = 0;
 static gp_tray_callbacks_t g_cbs;
 static NOTIFYICONDATAW g_nid;
-static WCHAR g_pending_tip[128] = L"GamePulse - Idle";
+static WCHAR g_pending_tip[128] = L"GamePulse - 待机中";
+static int   g_pending_state    = GP_TRAY_STATE_IDLE;
 
-static void copy_pending_tip(WCHAR *dst, size_t cap) {
+static HICON icon_for_state(int state) {
+    uint32_t res_id = 101u;
+    if (state == GP_TRAY_STATE_BOOST) res_id = 102u;
+    else if (state == GP_TRAY_STATE_PAUSED) res_id = 103u;
+    return (HICON)gp_win32_load_app_icon_id(res_id, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON));
+}
+
+static void copy_pending_state(WCHAR *dst, size_t cap, int *out_state) {
     EnterCriticalSection(&g_tray_lock);
     wcsncpy(dst, g_pending_tip, cap - 1);
     dst[cap - 1] = L'\0';
+    if (out_state) *out_state = g_pending_state;
     LeaveCriticalSection(&g_tray_lock);
 }
 
 static void add_tray_icon(HWND hwnd) {
+    int st = GP_TRAY_STATE_IDLE;
     memset(&g_nid, 0, sizeof(g_nid));
     g_nid.cbSize = (DWORD)sizeof(g_nid);
     g_nid.hWnd = hwnd;
     g_nid.uID = GP_TRAY_UID;
     g_nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     g_nid.uCallbackMessage = GP_WM_TRAY;
-    g_nid.hIcon = LoadIconW(NULL, MAKEINTRESOURCEW(32512));
-    copy_pending_tip(g_nid.szTip, 128);
+    copy_pending_state(g_nid.szTip, 128, &st);
+    g_nid.hIcon = icon_for_state(st);
     Shell_NotifyIconW(NIM_ADD, &g_nid);
 }
 
@@ -70,13 +85,19 @@ static void show_context_menu(HWND hwnd) {
 
     AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_STATUS, status_w);
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(menu, MF_STRING, IDM_PAUSE, paused ? L"Resume Monitoring" : L"Pause Monitoring");
-    AppendMenuW(menu, MF_STRING, IDM_SETTINGS, L"Settings...");
-    AppendMenuW(menu, MF_STRING, IDM_OPEN_CFG, L"Edit gamepulse.ini (Notepad)");
-    AppendMenuW(menu, MF_STRING, IDM_OPEN_HTML, L"Open Latest Report (HTML)");
-    AppendMenuW(menu, MF_STRING, IDM_OPEN_REPORTS, L"Open Reports Folder");
+    AppendMenuW(menu, MF_STRING, IDM_OPEN_MAIN,    L"打开主界面");
+    AppendMenuW(menu, MF_STRING, IDM_MANAGE_APPS,  L"进程规则...");
+    AppendMenuW(menu, MF_STRING, IDM_REPORTS_TAB,  L"对局战报与对比...");
+    AppendMenuW(menu, MF_STRING, IDM_SETTINGS,     L"调度设置...");
+    AppendMenuW(menu, MF_STRING, IDM_LOG_TAB,      L"运行日志...");
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(menu, MF_STRING, IDM_EXIT, L"Exit & Restore");
+    AppendMenuW(menu, MF_STRING, IDM_PAUSE, paused ? L"恢复监控" : L"暂停监控");
+    AppendMenuW(menu, MF_STRING, IDM_OPEN_HTML,    L"打开最新图表战报 (HTML)");
+    AppendMenuW(menu, MF_STRING, IDM_OPEN_REPORTS, L"打开战报文件夹");
+    AppendMenuW(menu, MF_STRING, IDM_OPEN_CFG,     L"编辑配置文件 (INI)");
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_STRING, IDM_EXIT,         L"退出 GamePulse");
+    SetMenuDefaultItem(menu, IDM_OPEN_MAIN, FALSE);
 
     GetCursorPos(&pt);
     SetForegroundWindow(hwnd);
@@ -94,16 +115,23 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     switch (msg) {
     case GP_WM_TRAY:
         if (lp == WM_LBUTTONDBLCLK) {
-            gp_ui_show_settings(&g_cbs.ui_cbs);
+            gp_ui_show_main(&g_cbs.ui_cbs, 0);
         } else if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) {
             show_context_menu(hwnd);
         }
         return 0;
 
-    case GP_WM_UPDATE_TIP:
-        copy_pending_tip(g_nid.szTip, 128);
-        g_nid.uFlags = NIF_TIP;
+    case GP_WM_UPDATE_TIP: {
+        int st = GP_TRAY_STATE_IDLE;
+        copy_pending_state(g_nid.szTip, 128, &st);
+        g_nid.hIcon = icon_for_state(st);
+        g_nid.uFlags = NIF_TIP | NIF_ICON;
         Shell_NotifyIconW(NIM_MODIFY, &g_nid);
+        return 0;
+    }
+
+    case GP_WM_SHOW_MAIN:
+        gp_ui_show_main(&g_cbs.ui_cbs, 0);
         return 0;
 
     case WM_ENDSESSION:
@@ -115,11 +143,13 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_COMMAND:
         switch (LOWORD(wp)) {
+        case IDM_OPEN_MAIN:   gp_ui_show_main(&g_cbs.ui_cbs, 0); break;
+        case IDM_MANAGE_APPS: gp_ui_show_main(&g_cbs.ui_cbs, 1); break;
+        case IDM_REPORTS_TAB: gp_ui_show_main(&g_cbs.ui_cbs, 2); break;
+        case IDM_SETTINGS:    gp_ui_show_main(&g_cbs.ui_cbs, 3); break;
+        case IDM_LOG_TAB:     gp_ui_show_main(&g_cbs.ui_cbs, 4); break;
         case IDM_PAUSE:
             if (g_cbs.on_toggle_pause) g_cbs.on_toggle_pause(g_cbs.user);
-            break;
-        case IDM_SETTINGS:
-            gp_ui_show_settings(&g_cbs.ui_cbs);
             break;
         case IDM_OPEN_CFG:
             if (g_cbs.on_open_config) g_cbs.on_open_config(g_cbs.user);
@@ -140,7 +170,7 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
 
     case WM_DESTROY:
-        gp_ui_close_settings();
+        gp_ui_close_main();
         Shell_NotifyIconW(NIM_DELETE, &g_nid);
         EnterCriticalSection(&g_tray_lock);
         g_tray_hwnd = NULL;
@@ -150,6 +180,20 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     default:
         return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+}
+
+static void allow_uipi_wake_message(HWND hwnd) {
+    typedef BOOL (WINAPI *pfn_ChangeWindowMessageFilterEx)(HWND, UINT, DWORD, PVOID);
+    HMODULE u32 = GetModuleHandleW(L"user32.dll");
+    FARPROC sym;
+    if (!hwnd || !u32) return;
+    sym = GetProcAddress(u32, "ChangeWindowMessageFilterEx");
+    if (sym) {
+        pfn_ChangeWindowMessageFilterEx fn = NULL;
+        memcpy(&fn, &sym, sizeof(fn));
+        /* MSGFLT_ALLOW = 1: lets standard-user double-click wake an elevated Admin tray instance */
+        (void)fn(hwnd, GP_WM_SHOW_MAIN, 1u, NULL);
     }
 }
 
@@ -172,7 +216,13 @@ static DWORD WINAPI tray_thread_proc(LPVOID param) {
     g_tray_hwnd = hwnd;
     LeaveCriticalSection(&g_tray_lock);
 
-    if (hwnd) add_tray_icon(hwnd);
+    if (hwnd) {
+        allow_uipi_wake_message(hwnd);
+        add_tray_icon(hwnd);
+        if (g_cbs.start_visible) {
+            gp_ui_show_main(&g_cbs.ui_cbs, 0);
+        }
+    }
     if (g_tray_ready) SetEvent(g_tray_ready);
     if (!hwnd) return 1;
 
@@ -210,12 +260,13 @@ bool gp_tray_start(const gp_tray_callbacks_t *cbs) {
     return hwnd != NULL;
 }
 
-void gp_tray_update_tooltip(const char *utf8_tip) {
+void gp_tray_update_status(const char *utf8_tip, int tray_state) {
     HWND hwnd;
     if (!utf8_tip || !g_lock_ready) return;
     EnterCriticalSection(&g_tray_lock);
     MultiByteToWideChar(CP_UTF8, 0, utf8_tip, -1, g_pending_tip, 128);
     g_pending_tip[127] = L'\0';
+    g_pending_state = tray_state;
     hwnd = g_tray_hwnd;
     LeaveCriticalSection(&g_tray_lock);
     if (hwnd) PostMessageW(hwnd, GP_WM_UPDATE_TIP, 0, 0);
@@ -223,19 +274,30 @@ void gp_tray_update_tooltip(const char *utf8_tip) {
 
 void gp_tray_stop(void) {
     HWND hwnd = NULL;
+    bool joined = true;
     if (g_lock_ready) {
         EnterCriticalSection(&g_tray_lock);
         hwnd = g_tray_hwnd;
         LeaveCriticalSection(&g_tray_lock);
     }
-    if (hwnd) PostMessageW(hwnd, WM_CLOSE, 0, 0);
+    if (hwnd) {
+        PostMessageW(hwnd, WM_CANCELMODE, 0, 0);
+        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+    }
     if (g_tray_thread) {
-        WaitForSingleObject(g_tray_thread, 3000);
+        joined = (WaitForSingleObject(g_tray_thread, 3000) == WAIT_OBJECT_0);
         CloseHandle(g_tray_thread);
         g_tray_thread = NULL;
     }
-    if (g_lock_ready) {
+    if (g_lock_ready && joined) {
         DeleteCriticalSection(&g_tray_lock);
         g_lock_ready = false;
     }
+}
+
+bool gp_tray_activate_existing(void) {
+    HWND existing = FindWindowW(L"GamePulseTrayClass", L"GamePulse");
+    if (!existing) return false;
+    PostMessageW(existing, GP_WM_SHOW_MAIN, 0, 0);
+    return true;
 }

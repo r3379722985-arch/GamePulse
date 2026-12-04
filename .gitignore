@@ -2,5 +2,8 @@
 *.obj
 *.pdb
 *.ilk
+*.res
+*.tmp
 build/
 dist/
+SHA256SUMS.txt

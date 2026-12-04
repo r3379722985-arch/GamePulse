@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define GP_VERSION          "0.8.0"
+#define GP_VERSION          "1.1.6"
 #define GP_MAX_NAME_LEN     64
 #define GP_MAX_PATH_UTF8    1024
 #define GP_MAX_LIST_ITEMS   128
@@ -18,6 +18,18 @@
 #define GP_MAX_TIMELINE_PTS 360
 #define GP_MAX_PROFILES     32
 #define GP_MAX_EXTRA_THROTTLE 32
+#define GP_LOG_MAX_ENTRIES  200
+#define GP_LOG_MSG_LEN      160
+
+/* UI Theme modes */
+#define GP_THEME_AUTO       0u
+#define GP_THEME_LIGHT      1u
+#define GP_THEME_DARK       2u
+
+/* Action log severity levels */
+#define GP_LOG_INFO         0u
+#define GP_LOG_BOOST        1u
+#define GP_LOG_WARN         2u
 
 /* Official NVIDIA NVML clock throttle reason bitmask */
 #define GP_THROTTLE_GPU_IDLE         0x0000000000000001ULL
@@ -105,6 +117,7 @@ typedef struct {
     uint32_t afterburner_game_profile; /* 0 = disabled, 1..5 */
     uint32_t afterburner_idle_profile; /* 0 = disabled, 1..5 */
     char afterburner_path[GP_MAX_PATH_UTF8];
+    uint32_t ui_theme;
     uint32_t fallback_poll_ms;
     uint32_t telemetry_interval_ms;
 } gp_config_t;
@@ -140,11 +153,13 @@ typedef struct {
     bool cpu_sets_pinned;
     bool io_prio_applied;
     bool focus_lifted;
+    bool orig_captured;
     char name[GP_MAX_NAME_LEN];
 } gp_throttled_entry_t;
 
 typedef struct {
     uint32_t pid;
+    uint64_t primary_swapchain;
     uint64_t last_present_qpc;
     uint32_t last_page_faults;
     uint32_t recent_pf_delta;
@@ -295,6 +310,8 @@ void gp_state_clear_throttled(gp_state_t *st);
 
 /* Frametime Histogram & Stutter Attribution */
 void gp_ft_reset(gp_frametime_stats_t *ft);
+bool gp_game_accept_present(gp_game_entry_t *ge, uint64_t swapchain_ptr,
+                            uint64_t qpc_ts, uint64_t qpc_freq, double *out_dt_ms);
 bool gp_ft_record_ms(gp_frametime_stats_t *ft, double dt_ms, uint32_t stutter_threshold_ms);
 void gp_ft_attribute_stutter(gp_frametime_stats_t *ft, const gp_gpu_sample_t *last_gpu,
                              uint32_t free_ram_mb);
@@ -360,8 +377,44 @@ size_t gp_format_autostart_xml(const char *exe_path, const char *work_dir,
                                bool highest_privileges, char *out, size_t cap);
 
 /* Crash-Safe State Snapshot (Power GUID + Throttled PIDs) */
+void gp_state_build_snapshot(const gp_state_t *st, const char *saved_power_guid,
+                             uint32_t ab_idle_profile, const char *ab_path,
+                             gp_state_snapshot_t *out_snap);
 size_t gp_snapshot_format(const gp_state_snapshot_t *snap, char *out, size_t cap);
 bool gp_snapshot_parse(gp_state_snapshot_t *snap, const char *text);
 
+
+
+/* In-Memory Action Log Ring Buffer (zero disk I/O) */
+typedef struct {
+    uint32_t seq;
+    uint8_t level;
+    char time_str[12];
+    char text[GP_LOG_MSG_LEN];
+} gp_log_entry_t;
+
+typedef struct {
+    gp_log_entry_t entries[GP_LOG_MAX_ENTRIES];
+    size_t head;
+    size_t count;
+    uint32_t next_seq;
+} gp_log_ring_t;
+
+void gp_log_init(gp_log_ring_t *ring);
+void gp_log_push(gp_log_ring_t *ring, uint8_t level, const char *time_str, const char *text);
+size_t gp_log_copy_recent(const gp_log_ring_t *ring, gp_log_entry_t *out, size_t max_items);
+void gp_log_clear(gp_log_ring_t *ring);
+
+/* Per-Game Profile CRUD */
+bool gp_config_bundle_upsert_profile(gp_config_bundle_t *b, const gp_game_profile_t *prof);
+bool gp_config_bundle_remove_profile(gp_config_bundle_t *b, const char *game_name);
+
+/* Pure-C Steam VDF / ACF Manifest Parsers */
+size_t gp_parse_steam_library_paths(const char *vdf_text, char out_paths[][GP_MAX_PATH_UTF8], size_t max_paths);
+bool gp_parse_steam_acf_meta(const char *acf_text, char *out_name, size_t name_cap,
+                             char *out_installdir, size_t dir_cap, uint32_t *out_appid);
+bool gp_is_non_game_helper_exe(const char *exe_name);
+bool gp_is_steam_non_game_appid(uint32_t appid);
+bool gp_win32_prio_should_lower(uint32_t cur_prio_class, gp_throttle_prio_t target);
 
 #endif /* GAMEPULSE_CORE_H */
