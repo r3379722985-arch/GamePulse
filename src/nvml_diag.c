@@ -7,6 +7,13 @@
 
 #include "nvml_diag.h"
 
+#ifndef LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR
+#define LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR 0x00000100u
+#endif
+#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800u
+#endif
+
 #include <stdio.h>
 #include <string.h>
 
@@ -68,18 +75,49 @@ static void load_sym(HMODULE dll, const char *name, void *dst, size_t sz) {
     if (sym) memcpy(dst, &sym, sz);
 }
 
+static bool query_program_files_dir_w(WCHAR *out_dir, size_t cap) {
+    HKEY hkey = NULL;
+    DWORD sz, type = 0;
+    if (!out_dir || cap == 0) return false;
+    memset(out_dir, 0, cap * sizeof(WCHAR));
+    /* Prefer trusted HKLM ProgramFilesDir over user-mutable %ProgramFiles% environment variable */
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                      L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion",
+                      0, KEY_QUERY_VALUE, &hkey) == ERROR_SUCCESS) {
+        sz = (DWORD)((cap - 1u) * sizeof(WCHAR));
+        if (RegQueryValueExW(hkey, L"ProgramFilesDir", NULL, &type, (LPBYTE)out_dir, &sz) == ERROR_SUCCESS &&
+            type == REG_SZ && sz >= sizeof(WCHAR)) {
+            size_t wchars = (size_t)sz / sizeof(WCHAR);
+            if (wchars >= cap) wchars = cap - 1u;
+            out_dir[wchars] = L'\0';
+            if (out_dir[0] != L'\0') {
+                RegCloseKey(hkey);
+                return true;
+            }
+        }
+        RegCloseKey(hkey);
+    }
+    {
+        DWORD n = GetEnvironmentVariableW(L"ProgramFiles", out_dir, (DWORD)cap);
+        if (n > 0 && n < (DWORD)cap) {
+            out_dir[cap - 1u] = L'\0';
+            return true;
+        }
+    }
+    return false;
+}
+
 static HMODULE load_nvml_library(void) {
-    HMODULE h = LoadLibraryW(L"nvml.dll");
+    HMODULE h = LoadLibraryExW(L"nvml.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (h) return h;
 
     {
         WCHAR prog[MAX_PATH];
-        DWORD n = GetEnvironmentVariableW(L"ProgramFiles", prog, MAX_PATH);
-        if (n > 0 && n < MAX_PATH) {
+        if (query_program_files_dir_w(prog, MAX_PATH)) {
             WCHAR fallback[MAX_PATH];
             _snwprintf(fallback, MAX_PATH, L"%ls\\NVIDIA Corporation\\NVSMI\\nvml.dll", prog);
             fallback[MAX_PATH - 1] = L'\0';
-            h = LoadLibraryW(fallback);
+            h = LoadLibraryExW(fallback, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
         }
     }
     return h;

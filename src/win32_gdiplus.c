@@ -6,6 +6,10 @@
 
 #include "win32_gdiplus.h"
 
+#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800u
+#endif
+
 #include <stdlib.h>
 #include <string.h>
 
@@ -89,7 +93,7 @@ bool gp_gfx_init(void) {
         return g_gdip_ok;
     }
     g_gdip_refs = 1;
-    g_gdip_dll = LoadLibraryW(L"gdiplus.dll");
+    g_gdip_dll = LoadLibraryExW(L"gdiplus.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!g_gdip_dll) {
         g_gdip_ok = false;
         return false;

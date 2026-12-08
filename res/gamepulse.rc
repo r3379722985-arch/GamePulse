@@ -8,8 +8,8 @@ LANGUAGE 0x09, 0x01
 1 24 "gamepulse.manifest"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 1,1,6,0
- PRODUCTVERSION 1,1,6,0
+ FILEVERSION 1,1,9,0
+ PRODUCTVERSION 1,1,9,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -22,12 +22,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "GamePulse Project"
             VALUE "FileDescription", "GamePulse - Native Gaming Scheduler & Telemetry"
-            VALUE "FileVersion", "1.1.6.0"
+            VALUE "FileVersion", "1.1.9.0"
             VALUE "InternalName", "gamepulse"
             VALUE "LegalCopyright", "MIT License"
             VALUE "OriginalFilename", "gamepulse.exe"
             VALUE "ProductName", "GamePulse"
-            VALUE "ProductVersion", "1.1.6.0"
+            VALUE "ProductVersion", "1.1.9.0"
         END
     END
     BLOCK "VarFileInfo"

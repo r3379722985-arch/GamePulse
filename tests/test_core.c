@@ -1,4 +1,3 @@
-#define _CRT_SECURE_NO_WARNINGS
 #include "../src/core.h"
 #include "../src/report_html.h"
 #include <assert.h>
@@ -945,6 +944,55 @@ static void test_v110_log_ring_and_theme_and_steam(void) {
         assert(strstr(html, "GPU Temp / Power") != NULL);
         assert(strstr(html, "1750 MHz") != NULL);
         free(html);
+    }
+
+    /* 11. v1.1.8 regressions: --compare 0-baseline percentage shows n/a instead of +0.0% */
+    {
+        gp_report_summary_t a, b;
+        char cmp[4096];
+        memset(&a, 0, sizeof(a));
+        memset(&b, 0, sizeof(b));
+        a.valid = true; snprintf(a.game, sizeof(a.game), "cs2.exe"); a.duration_sec = 60;
+        b.valid = true; snprintf(b.game, sizeof(b.game), "cs2.exe"); b.duration_sec = 60;
+        a.total_frames = 0; a.avg_fps = 0.0;
+        b.total_frames = 6000; b.avg_fps = 120.0; b.low_1_fps = 95.0;
+        assert(gp_report_format_compare(&a, "a.json", &b, "b.json", cmp, sizeof(cmp)) > 0);
+        assert(strstr(cmp, "+120.0 (   n/a) [BETTER]") != NULL);
+        assert(strstr(cmp, "+120.0 ( +0.0%)") == NULL);
+        /* Equal 0 vs 0 still shows +0.0% */
+        assert(strstr(cmp, "+0.0 ( +0.0%)") != NULL);
+    }
+
+    /* 12. v1.1.9 regressions: 4-LLC multi-CCD split, quoted afterburner_path, UTF-8 bundle save/load */
+    {
+        gp_cpu_set_entry_t quad_ccd[] = {
+            {10, 0, 0, 0}, {11, 0, 0, 1},
+            {12, 0, 1, 2}, {13, 0, 1, 3},
+            {14, 0, 2, 4}, {15, 0, 2, 5},
+            {16, 0, 3, 6}, {17, 0, 3, 7}
+        };
+        gp_cpu_topology_t topo;
+        gp_topology_analyze(quad_ccd, 8, &topo);
+        assert(topo.kind == GP_TOPO_MULTI_CCD);
+        assert(topo.primary_count == 2u);
+        assert(topo.bg_count == 6u);
+        assert(topo.bg_ids[0] == 12u && topo.bg_ids[5] == 17u);
+    }
+    {
+        gp_config_bundle_t b1, b2;
+        const char *utf8_ini = "test_中文配置_v119.ini";
+        gp_config_bundle_init(&b1);
+        assert(gp_config_bundle_parse_text(&b1,
+            "[general]\n"
+            "afterburner_path = \"C:\\Program Files (x86)\\MSI Afterburner\\MSIAfterburner.exe\"\n"
+            "[games]\ncs2.exe\n"));
+        assert(strcmp(b1.base_cfg.afterburner_path,
+                      "C:\\Program Files (x86)\\MSI Afterburner\\MSIAfterburner.exe") == 0);
+        assert(gp_config_bundle_save_file(&b1, utf8_ini));
+        gp_config_bundle_init(&b2);
+        assert(gp_config_bundle_load_file(&b2, utf8_ini));
+        assert(strcmp(b2.base_cfg.afterburner_path, b1.base_cfg.afterburner_path) == 0);
+        remove(utf8_ini);
     }
 }
 

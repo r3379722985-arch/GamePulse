@@ -62,6 +62,7 @@ typedef struct {
     bool active_power_extreme;
     bool timer_res_boosted;
     bool afterburner_switched;
+    uint32_t active_ab_game_profile;
     uint32_t saved_ab_idle_profile;
     char saved_ab_path[GP_MAX_PATH_UTF8];
 } app_ctx_t;
@@ -276,8 +277,26 @@ static void throttle_existing_cb(uint32_t pid, const char *name, void *user) {
     }
 }
 
-static void print_and_save_session_report(const app_ctx_t *ctx) {
-    const gp_session_stats_t *ss = &ctx->session;
+typedef struct {
+    gp_session_stats_t *ss;
+    bool save_json;
+    bool save_html;
+} pending_report_t;
+
+static void capture_pending_report_locked(const app_ctx_t *ctx, pending_report_t *out_pr) {
+    if (!ctx || !out_pr || ctx->dry_run) return;
+    if (out_pr->ss) {
+        free(out_pr->ss);
+        out_pr->ss = NULL;
+    }
+    out_pr->ss = (gp_session_stats_t *)malloc(sizeof(gp_session_stats_t));
+    if (!out_pr->ss) return;
+    *out_pr->ss = ctx->session;
+    out_pr->save_json = ctx->cfg.save_session_reports;
+    out_pr->save_html = ctx->cfg.save_html_reports;
+}
+
+static void print_and_save_session_report(const gp_session_stats_t *ss, bool save_json, bool save_html) {
     uint64_t dur_sec = (ss->end_ms > ss->start_ms) ? ((ss->end_ms - ss->start_ms) / 1000ULL) : 0ULL;
     unsigned long mins = (unsigned long)(dur_sec / 60ULL);
     unsigned long secs = (unsigned long)(dur_sec % 60ULL);
@@ -338,7 +357,7 @@ static void print_and_save_session_report(const app_ctx_t *ctx) {
 
     printf("  Verdict         : %s\n", gp_session_verdict(ss));
 
-    if ((ctx->cfg.save_session_reports || ctx->cfg.save_html_reports) && dur_sec >= 5ULL) {
+    if ((save_json || save_html) && dur_sec >= 5ULL) {
         char json_buf[4096];
         char *html_buf = NULL;
         char gpu_name[96] = "Unavailable";
@@ -348,11 +367,11 @@ static void print_and_save_session_report(const app_ctx_t *ctx) {
         const char *hptr = NULL;
 
         gp_nvml_get_gpu_name(gpu_name, sizeof(gpu_name));
-        if (ctx->cfg.save_session_reports &&
+        if (save_json &&
             gp_session_format_json(ss, gpu_name, json_buf, sizeof(json_buf)) > 0) {
             jptr = json_buf;
         }
-        if (ctx->cfg.save_html_reports) {
+        if (save_html) {
             html_buf = (char *)malloc(131072);
             if (html_buf && gp_session_format_html(ss, gpu_name, html_buf, 131072) > 0) {
                 hptr = html_buf;
@@ -367,6 +386,14 @@ static void print_and_save_session_report(const app_ctx_t *ctx) {
         free(html_buf);
     }
     printf("  ------------------------------------------------------------------\n");
+    fflush(stdout);
+}
+
+static void flush_pending_report(pending_report_t *pr) {
+    if (!pr || !pr->ss) return;
+    print_and_save_session_report(pr->ss, pr->save_json, pr->save_html);
+    free(pr->ss);
+    pr->ss = NULL;
 }
 
 static void enter_boost_locked(app_ctx_t *ctx, const char *trigger_game, uint32_t trigger_pid) {
@@ -430,6 +457,7 @@ static void enter_boost_locked(app_ctx_t *ctx, const char *trigger_game, uint32_
     if (!ctx->dry_run && ctx->cfg.afterburner_game_profile >= 1u && ctx->cfg.afterburner_game_profile <= 5u) {
         if (gp_win32_trigger_afterburner_profile(ctx->cfg.afterburner_path, ctx->cfg.afterburner_game_profile)) {
             ctx->afterburner_switched = true;
+            ctx->active_ab_game_profile = ctx->cfg.afterburner_game_profile;
             ctx->saved_ab_idle_profile = ctx->cfg.afterburner_idle_profile;
             snprintf(ctx->saved_ab_path, sizeof(ctx->saved_ab_path), "%s", ctx->cfg.afterburner_path);
             printf("  [Afterburner] Triggered game profile %u.\n", ctx->cfg.afterburner_game_profile);
@@ -469,7 +497,7 @@ static void enter_boost_locked(app_ctx_t *ctx, const char *trigger_game, uint32_
     fflush(stdout);
 }
 
-static void exit_boost_locked(app_ctx_t *ctx, bool print_report) {
+static void exit_boost_locked(app_ctx_t *ctx, bool print_report, pending_report_t *out_pr) {
     size_t i;
     size_t restored = 0;
     size_t gone = 0;
@@ -560,6 +588,7 @@ static void exit_boost_locked(app_ctx_t *ctx, bool print_report) {
                 }
             }
             ctx->afterburner_switched = false;
+            ctx->active_ab_game_profile = 0;
             ctx->saved_ab_idle_profile = 0;
         }
 
@@ -577,8 +606,8 @@ static void exit_boost_locked(app_ctx_t *ctx, bool print_report) {
         free(rem);
     }
 
-    if (!ctx->dry_run && print_report) {
-        print_and_save_session_report(ctx);
+    if (!ctx->dry_run && print_report && out_pr) {
+        capture_pending_report_locked(ctx, out_pr);
     }
     ctx->cfg = ctx->bundle.base_cfg;
     sync_boost_flag_locked(ctx);
@@ -600,7 +629,7 @@ static void scan_games_locked_cb(uint32_t pid, const char *name, void *user) {
     }
 }
 
-static void sync_active_game_session_locked(app_ctx_t *ctx, const char *reason) {
+static void sync_active_game_session_locked(app_ctx_t *ctx, const char *reason, pending_report_t *out_pr) {
     const char *cur_game;
     if (!ctx || !ctx->state.boost_active || ctx->state.active_game_count == 0u) return;
     cur_game = ctx->state.active_games[0].name;
@@ -614,7 +643,7 @@ static void sync_active_game_session_locked(app_ctx_t *ctx, const char *reason) 
         log_event_locked(ctx, GP_LOG_BOOST, "主游戏切换：%s -> %s，已自动拆分战报并重载独立配置",
                          ctx->session.game_name[0] ? ctx->session.game_name : "旧游戏", cur_game);
         ctx->session.end_ms = now_ms;
-        print_and_save_session_report(ctx);
+        if (out_pr) capture_pending_report_locked(ctx, out_pr);
         gp_session_reset(&ctx->session, cur_game, now_ms, free_ram);
         ctx->session.peak_throttled_count = ctx->state.throttled_count;
         ctx->last_tl_frames = 0;
@@ -630,7 +659,7 @@ static void sync_active_game_session_locked(app_ctx_t *ctx, const char *reason) 
     update_tray_tip_locked(ctx);
 }
 
-static void reconcile_after_hot_reload_locked(app_ctx_t *ctx) {
+static void reconcile_after_hot_reload_locked(app_ctx_t *ctx, pending_report_t *out_pr) {
     size_t i = 0;
     const uint32_t *bg_ids;
     size_t bg_cnt;
@@ -642,10 +671,10 @@ static void reconcile_after_hot_reload_locked(app_ctx_t *ctx) {
     gp_win32_enum_processes(scan_games_locked_cb, ctx);
     if (gp_state_prune_unwatched_games(&ctx->state, &ctx->cfg) == GP_ACT_EXIT_BOOST) {
         printf("  [Config] Active game removed from [games] -> exiting Boost Mode.\n");
-        exit_boost_locked(ctx, false);
+        exit_boost_locked(ctx, false, NULL);
         ctx->cfg = ctx->bundle.base_cfg;
     } else if (ctx->state.boost_active && ctx->state.active_game_count > 0) {
-        sync_active_game_session_locked(ctx, "Config");
+        sync_active_game_session_locked(ctx, "Config", out_pr);
     }
 
     if (!ctx->state.boost_active) {
@@ -709,6 +738,51 @@ static void reconcile_after_hot_reload_locked(app_ctx_t *ctx) {
                 log_event_locked(ctx, GP_LOG_INFO, "电源策略已即时更新为 %s (%s)",
                                  pname, ctx->cfg.extreme_power_tweaks ? "极限模式" : "标准高性能");
             }
+        }
+    }
+
+    /* Hot-reload MSI Afterburner game profile changes */
+    if (ctx->cfg.afterburner_game_profile >= 1u && ctx->cfg.afterburner_game_profile <= 5u) {
+        if (ctx->cfg.afterburner_game_profile != ctx->active_ab_game_profile) {
+            if (gp_win32_trigger_afterburner_profile(ctx->cfg.afterburner_path, ctx->cfg.afterburner_game_profile)) {
+                if (!ctx->afterburner_switched) {
+                    ctx->saved_ab_idle_profile = ctx->cfg.afterburner_idle_profile;
+                    snprintf(ctx->saved_ab_path, sizeof(ctx->saved_ab_path), "%s", ctx->cfg.afterburner_path);
+                } else if (ctx->cfg.afterburner_idle_profile >= 1u && ctx->cfg.afterburner_idle_profile <= 5u) {
+                    /* Keep previous idle profile if hot-reload sets idle=0 so exit still restores cleanly */
+                    ctx->saved_ab_idle_profile = ctx->cfg.afterburner_idle_profile;
+                    snprintf(ctx->saved_ab_path, sizeof(ctx->saved_ab_path), "%s", ctx->cfg.afterburner_path);
+                }
+                ctx->afterburner_switched = true;
+                ctx->active_ab_game_profile = ctx->cfg.afterburner_game_profile;
+                printf("  [Config] Triggered MSI Afterburner game profile %u.\n", ctx->cfg.afterburner_game_profile);
+                log_event_locked(ctx, GP_LOG_INFO, "小飞机已切换至游戏档位 %u", ctx->cfg.afterburner_game_profile);
+            } else {
+                fflush(stdout);
+                fprintf(stderr, "  [Config][WARN] Failed to invoke MSI Afterburner (%s, profile %u).\n",
+                        ctx->cfg.afterburner_path, ctx->cfg.afterburner_game_profile);
+                log_event_locked(ctx, GP_LOG_WARN, "小飞机档位 %u 切换失败，请检查路径配置",
+                                 ctx->cfg.afterburner_game_profile);
+            }
+        }
+    } else if (ctx->afterburner_switched && ctx->active_ab_game_profile != 0u) {
+        bool ab_restored = true;
+        if (ctx->saved_ab_idle_profile >= 1u && ctx->saved_ab_idle_profile <= 5u) {
+            if (gp_win32_trigger_afterburner_profile(ctx->saved_ab_path, ctx->saved_ab_idle_profile)) {
+                printf("  [Config] Restored MSI Afterburner idle profile %u.\n", ctx->saved_ab_idle_profile);
+                log_event_locked(ctx, GP_LOG_INFO, "小飞机已恢复至日常档位 %u", ctx->saved_ab_idle_profile);
+            } else {
+                ab_restored = false;
+                fflush(stdout);
+                fprintf(stderr, "  [Config][WARN] Failed to restore MSI Afterburner idle profile %u; will retry on exit.\n",
+                        ctx->saved_ab_idle_profile);
+                log_event_locked(ctx, GP_LOG_WARN, "小飞机日常档位 %u 恢复失败，退出游戏时将重试", ctx->saved_ab_idle_profile);
+            }
+        }
+        ctx->active_ab_game_profile = 0u;
+        if (ab_restored) {
+            ctx->afterburner_switched = false;
+            ctx->saved_ab_idle_profile = 0u;
         }
     }
 
@@ -823,16 +897,18 @@ static void on_proc_stop(uint32_t pid, void *user) {
     gp_action_t act;
     size_t prev_throttled;
     size_t prev_games;
+    pending_report_t pr;
 
+    memset(&pr, 0, sizeof(pr));
     EnterCriticalSection(&ctx->lock);
     prev_throttled = ctx->state.throttled_count;
     prev_games = ctx->state.active_game_count;
     act = gp_state_on_proc_stop(&ctx->state, pid);
     if (act == GP_ACT_EXIT_BOOST) {
-        exit_boost_locked(ctx, true);
+        exit_boost_locked(ctx, true, &pr);
     } else if (ctx->state.boost_active) {
         if (ctx->state.active_game_count != prev_games) {
-            sync_active_game_session_locked(ctx, "Session");
+            sync_active_game_session_locked(ctx, "Session", &pr);
         }
         if (ctx->state.throttled_count != prev_throttled) {
             persist_state_snapshot_locked(ctx);
@@ -840,6 +916,7 @@ static void on_proc_stop(uint32_t pid, void *user) {
         }
     }
     LeaveCriticalSection(&ctx->lock);
+    flush_pending_report(&pr);
 }
 
 static void on_dxgi_present(uint32_t pid, uint64_t swapchain_ptr, uint64_t qpc_ts, uint64_t qpc_freq, void *user) {
@@ -1171,7 +1248,9 @@ static void ui_get_bundle_cb(gp_config_bundle_t *out_bundle, void *user) {
 static bool ui_save_apply_bundle_cb(const gp_config_bundle_t *new_bundle, void *user) {
     app_ctx_t *ctx = (app_ctx_t *)user;
     uint64_t mt = 0;
+    pending_report_t pr;
     if (!new_bundle || !ctx) return false;
+    memset(&pr, 0, sizeof(pr));
 
     EnterCriticalSection(&ctx->cfg_io_lock);
     if (!gp_config_bundle_save_file(new_bundle, ctx->cfg_path)) {
@@ -1187,10 +1266,11 @@ static bool ui_save_apply_bundle_cb(const gp_config_bundle_t *new_bundle, void *
     ctx->cfg_mtime = mt;
     log_event_locked(ctx, GP_LOG_INFO, "配置已保存并热重载 (%zu 款游戏 / %zu 个后台目标 / %zu 个独立档)",
                      ctx->cfg.game_count, ctx->cfg.throttle_count, ctx->bundle.profile_count);
-    reconcile_after_hot_reload_locked(ctx);
+    reconcile_after_hot_reload_locked(ctx, &pr);
     if (ctx->wake_worker_event) SetEvent(ctx->wake_worker_event);
     LeaveCriticalSection(&ctx->lock);
     LeaveCriticalSection(&ctx->cfg_io_lock);
+    flush_pending_report(&pr);
 
     if (new_bundle->base_cfg.enable_gpu_telemetry && !gp_nvml_is_available()) {
         gp_nvml_init();
@@ -1241,7 +1321,7 @@ static void tray_toggle_pause_cb(void *user) {
         if (ctx->state.boost_active) {
             ctx->state.boost_active = false;
             ctx->state.active_game_count = 0;
-            exit_boost_locked(ctx, false);
+            exit_boost_locked(ctx, false, NULL);
         }
         update_tray_tip_locked(ctx);
         LeaveCriticalSection(&ctx->lock);
@@ -1312,6 +1392,8 @@ static void tray_get_status_cb(char *out_buf, int cap, bool *out_paused, void *u
 static void try_hot_reload_config(app_ctx_t *ctx) {
     uint64_t mt = 0;
     uint64_t prev_mt = 0;
+    pending_report_t pr;
+    memset(&pr, 0, sizeof(pr));
     EnterCriticalSection(&ctx->cfg_io_lock);
     if (!gp_win32_get_file_mtime(ctx->cfg_path, &mt)) {
         LeaveCriticalSection(&ctx->cfg_io_lock);
@@ -1338,7 +1420,7 @@ static void try_hot_reload_config(app_ctx_t *ctx) {
                     printf("[Config] Hot-reloaded %s (%zu games, %zu throttle targets, %zu profiles)\n",
                            ctx->cfg_path, ctx->cfg.game_count, ctx->cfg.throttle_count, ctx->bundle.profile_count);
                     log_event_locked(ctx, GP_LOG_INFO, "检测到外部修改，已自动热重载 gamepulse.ini");
-                    reconcile_after_hot_reload_locked(ctx);
+                    reconcile_after_hot_reload_locked(ctx, &pr);
                     fflush(stdout);
                     LeaveCriticalSection(&ctx->lock);
             } else {
@@ -1354,6 +1436,7 @@ static void try_hot_reload_config(app_ctx_t *ctx) {
         }
     }
     LeaveCriticalSection(&ctx->cfg_io_lock);
+    flush_pending_report(&pr);
 }
 
 static DWORD WINAPI worker_thread_proc(LPVOID param) {
@@ -1434,7 +1517,9 @@ static DWORD WINAPI worker_thread_proc(LPVOID param) {
             Sleep(100);
             gp_win32_dir_watch_next(dir_watch);
             try_hot_reload_config(ctx);
-            continue;
+            if (!boosted || gp_win32_now_ms() < next_sample_ms) {
+                continue;
+            }
         }
 
         if (boosted) {
@@ -2085,11 +2170,16 @@ int main(int argc, char **argv) {
         CloseHandle(h_worker);
     }
 
-    EnterCriticalSection(&ctx.lock);
-    if (ctx.state.boost_active) {
-        exit_boost_locked(&ctx, true);
+    {
+        pending_report_t pr;
+        memset(&pr, 0, sizeof(pr));
+        EnterCriticalSection(&ctx.lock);
+        if (ctx.state.boost_active) {
+            exit_boost_locked(&ctx, true, &pr);
+        }
+        LeaveCriticalSection(&ctx.lock);
+        flush_pending_report(&pr);
     }
-    LeaveCriticalSection(&ctx.lock);
 
     gp_nvml_shutdown();
     gp_win32_cleanup_sys_buffers();

@@ -406,6 +406,12 @@ bool gp_config_parse_text(gp_config_t *cfg, const char *text) {
                 if (endp != val && *endp == '\0' && pnum >= 0 && pnum <= 5) cfg->afterburner_idle_profile = (uint32_t)pnum;
                 else fprintf(stderr, "[Config][WARN] Invalid afterburner_idle_profile '%s' (expected 0..5).\n", val);
             } else if (gp_str_ieq(key, "afterburner_path")) {
+                size_t vlen = strlen(val);
+                if (vlen >= 2u && val[0] == '"' && val[vlen - 1u] == '"') {
+                    val[vlen - 1u] = '\0';
+                    val++;
+                    trim_inplace(val);
+                }
                 copy_str_trunc(cfg->afterburner_path, sizeof(cfg->afterburner_path), val);
             } else if (gp_str_ieq(key, "power_plan_name") && val[0] != '\0') {
                 copy_str_trunc(cfg->power_plan_name, sizeof(cfg->power_plan_name), val);
@@ -1030,6 +1036,20 @@ size_t gp_config_format_ini(const gp_config_t *cfg, char *out, size_t cap) {
     return pos;
 }
 
+static void delete_utf8_file(const char *path) {
+    if (!path || path[0] == '\0') return;
+#ifdef _WIN32
+    {
+        WCHAR wpath[1024];
+        if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, 1024) > 0) {
+            DeleteFileW(wpath);
+        }
+    }
+#else
+    remove(path);
+#endif
+}
+
 static bool atomic_replace_utf8(const char *tmp_path, const char *dst_path) {
 #ifdef _WIN32
     WCHAR wtmp[1024];
@@ -1079,7 +1099,7 @@ bool gp_config_save_file(const gp_config_t *cfg, const char *path) {
     free(buf);
 
     if (!ok) {
-        remove(tmp_path);
+        delete_utf8_file(tmp_path);
         return false;
     }
     return atomic_replace_utf8(tmp_path, path);
@@ -1398,7 +1418,7 @@ bool gp_config_bundle_save_file(const gp_config_bundle_t *b, const char *path) {
     free(buf);
 
     if (!ok) {
-        remove(tmp_path);
+        delete_utf8_file(tmp_path);
         return false;
     }
     return atomic_replace_utf8(tmp_path, path);
@@ -1444,11 +1464,12 @@ void gp_topology_analyze(const gp_cpu_set_entry_t *entries, size_t count, gp_cpu
         return;
     }
 
-    /* Priority 2: AMD Multi-CCD / Asymmetric L3 Cache (multiple LLC domains) */
+    /* Priority 2: AMD Multi-CCD / Asymmetric L3 Cache (multiple LLC domains:
+       keep CCD0 / min_llc clean for the game, route BG across all secondary LLC domains) */
     if (min_llc < max_llc) {
         out->kind = GP_TOPO_MULTI_CCD;
         for (i = 0; i < count; i++) {
-            if (entries[i].llc_index == max_llc) {
+            if (entries[i].llc_index > min_llc) {
                 if (out->bg_count < GP_MAX_CPU_SETS) {
                     out->bg_ids[out->bg_count++] = entries[i].id;
                 }
@@ -2002,14 +2023,22 @@ static size_t append_cmp_row_f(char *out, size_t cap, size_t pos,
                                const char *metric, double va, double vb, const char *unit, gp_cmp_dir_t dir) {
     char line[192];
     double diff = vb - va;
-    double pct = (va > 0.0001) ? ((diff * 100.0) / va) : 0.0;
     const char *tag = "";
     if (dir != GP_CMP_NEUTRAL && (diff > 0.05 || diff < -0.05)) {
         bool better = (dir == GP_CMP_LOWER_BETTER) ? (diff < 0.0) : (diff > 0.0);
         tag = better ? " [BETTER]" : " [WORSE]";
     }
-    snprintf(line, sizeof(line), "  %-18s | %8.1f %-3s | %8.1f %-3s | %+8.1f (%+5.1f%%)%s\n",
-             metric, va, unit, vb, unit, diff, pct, tag);
+    if (va > 0.0001) {
+        double pct = (diff * 100.0) / va;
+        snprintf(line, sizeof(line), "  %-18s | %8.1f %-3s | %8.1f %-3s | %+8.1f (%+5.1f%%)%s\n",
+                 metric, va, unit, vb, unit, diff, pct, tag);
+    } else if (diff > 0.0001 || diff < -0.0001) {
+        snprintf(line, sizeof(line), "  %-18s | %8.1f %-3s | %8.1f %-3s | %+8.1f (   n/a)%s\n",
+                 metric, va, unit, vb, unit, diff, tag);
+    } else {
+        snprintf(line, sizeof(line), "  %-18s | %8.1f %-3s | %8.1f %-3s | %+8.1f ( +0.0%%)%s\n",
+                 metric, va, unit, vb, unit, diff, tag);
+    }
     return append_fmt(out, cap, pos, line);
 }
 
