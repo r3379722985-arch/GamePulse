@@ -1,4 +1,6 @@
+#ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS
+#endif
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0A00
 #endif
@@ -57,6 +59,9 @@ typedef MEMORY_PRIORITY_INFORMATION GP_MEMORY_PRIORITY_INFO;
 #ifndef EVENT_HEADER_FLAG_64_BIT_HEADER
 #define EVENT_HEADER_FLAG_64_BIT_HEADER 0x0040
 #endif
+#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800u
+#endif
 #define GP_DXGI_PRESENT_TEST 0x00000001u
 #define GP_APP_ICON_RES_ID   101u
 
@@ -93,7 +98,7 @@ static BOOL CALLBACK init_tdh_once_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) 
     HMODULE h_tdh;
     FARPROC sym;
     (void)once; (void)param; (void)ctx;
-    h_tdh = LoadLibraryW(L"tdh.dll");
+    h_tdh = LoadLibraryExW(L"tdh.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!h_tdh) return TRUE;
     sym = GetProcAddress(h_tdh, "TdhGetEventInformation");
     if (sym) memcpy(&g_fn_tdh_get_ev_info, &sym, sizeof(g_fn_tdh_get_ev_info));
@@ -768,7 +773,7 @@ static void enable_dpi_awareness(void) {
     typedef BOOL (WINAPI *pfn_SetProcessDpiAwarenessContext)(HANDLE);
     typedef BOOL (WINAPI *pfn_SetProcessDPIAware)(void);
     HMODULE u32 = GetModuleHandleW(L"user32.dll");
-    if (!u32) u32 = LoadLibraryW(L"user32.dll");
+    if (!u32) u32 = LoadLibraryExW(L"user32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!u32) return;
     {
         FARPROC sym = GetProcAddress(u32, "SetProcessDpiAwarenessContext");
@@ -789,7 +794,21 @@ static void enable_dpi_awareness(void) {
     }
 }
 
+static void harden_dll_search_order(void) {
+    typedef BOOL (WINAPI *pfn_SetDefaultDllDirectories)(DWORD);
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    FARPROC sym;
+    if (!k32) return;
+    sym = GetProcAddress(k32, "SetDefaultDllDirectories");
+    if (sym) {
+        pfn_SetDefaultDllDirectories fn = NULL;
+        memcpy(&fn, &sym, sizeof(fn));
+        (void)fn(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
+}
+
 void gp_win32_init_console(void) {
+    harden_dll_search_order();
     enable_dpi_awareness();
     SetConsoleOutputCP(CP_UTF8);
     SetConsoleCP(CP_UTF8);
@@ -2193,7 +2212,6 @@ bool gp_win32_install_autostart(bool highest_privileges) {
     WCHAR xml_path[MAX_PATH];
     WCHAR schtasks[MAX_PATH];
     WCHAR cmd[1024];
-    FILE *fp;
     size_t xlen;
     DWORD ec = 1;
     bool ok = false;
@@ -2206,16 +2224,37 @@ bool gp_win32_install_autostart(bool highest_privileges) {
         if (xlen > 0 && GetTempPathW(MAX_PATH, temp_dir) > 0) {
             int wlen = MultiByteToWideChar(CP_UTF8, 0, xml_buf, (int)xlen, NULL, 0);
             WCHAR *wxml = (wlen > 0) ? (WCHAR *)malloc((size_t)wlen * sizeof(WCHAR)) : NULL;
-            _snwprintf(xml_path, MAX_PATH, L"%lsGamePulse_AutoStart_%lu.xml", temp_dir, (unsigned long)GetCurrentProcessId());
-            xml_path[MAX_PATH - 1] = L'\0';
             if (wxml) {
+                HANDLE hf = INVALID_HANDLE_VALUE;
+                bool created_xml = false;
+                int attempt;
                 MultiByteToWideChar(CP_UTF8, 0, xml_buf, (int)xlen, wxml, wlen);
-                fp = _wfopen(xml_path, L"wb");
-                if (fp) {
-                    static const unsigned char utf16le_bom[2] = { 0xFF, 0xFE };
-                    ok = (fwrite(utf16le_bom, 1, 2, fp) == 2) &&
-                         (fwrite(wxml, sizeof(WCHAR), (size_t)wlen, fp) == (size_t)wlen);
-                    fclose(fp);
+                for (attempt = 0; attempt < 8; attempt++) {
+                    LARGE_INTEGER qpc;
+                    uint64_t nonce;
+                    qpc.QuadPart = 0;
+                    QueryPerformanceCounter(&qpc);
+                    nonce = ((uint64_t)qpc.QuadPart ^ ((uint64_t)GetTickCount64() << 17) ^
+                             ((uint64_t)GetCurrentProcessId() << 3) ^ (uint64_t)(unsigned)attempt);
+                    _snwprintf(xml_path, MAX_PATH, L"%lsGamePulse_AS_%lu_%08lx%08lx.xml",
+                               temp_dir, (unsigned long)GetCurrentProcessId(),
+                               (unsigned long)(nonce >> 32), (unsigned long)(nonce & 0xFFFFFFFFu));
+                    xml_path[MAX_PATH - 1] = L'\0';
+                    /* CREATE_NEW prevents symlink/TOCTOU overwrite in %TEMP% */
+                    hf = CreateFileW(xml_path, GENERIC_WRITE, 0, NULL, CREATE_NEW,
+                                     FILE_ATTRIBUTE_TEMPORARY, NULL);
+                    if (hf != INVALID_HANDLE_VALUE) {
+                        created_xml = true;
+                        break;
+                    }
+                }
+                if (hf != INVALID_HANDLE_VALUE) {
+                    static const BYTE utf16le_bom[2] = { 0xFF, 0xFE };
+                    DWORD wr1 = 0, wr2 = 0;
+                    DWORD bytes = (DWORD)((size_t)wlen * sizeof(WCHAR));
+                    ok = WriteFile(hf, utf16le_bom, 2u, &wr1, NULL) && (wr1 == 2u) &&
+                         WriteFile(hf, wxml, bytes, &wr2, NULL) && (wr2 == bytes);
+                    CloseHandle(hf);
                 }
                 free(wxml);
                 if (ok) {
@@ -2228,7 +2267,9 @@ bool gp_win32_install_autostart(bool highest_privileges) {
                                 (unsigned long)ec, err_log[0] ? ": " : "", err_log);
                     }
                 }
-                DeleteFileW(xml_path);
+                if (created_xml) {
+                    DeleteFileW(xml_path);
+                }
             }
         }
     }
@@ -2714,44 +2755,45 @@ static void find_best_exe_in_dir_w(const WCHAR *dir_w, int depth,
     FindClose(hf);
 }
 
-static bool query_steam_root_utf8(char *out_root, size_t cap) {
+static bool query_steam_reg_str(HKEY root, const WCHAR *subkey, const WCHAR *val_name,
+                                char *out_utf8, size_t cap) {
     HKEY hkey = NULL;
     WCHAR wval[1024];
-    DWORD sz, type;
+    DWORD sz = (DWORD)(1023u * sizeof(WCHAR));
+    DWORD type = 0;
+    if (RegOpenKeyExW(root, subkey, 0, KEY_QUERY_VALUE, &hkey) != ERROR_SUCCESS) return false;
+    memset(wval, 0, sizeof(wval));
+    if (RegQueryValueExW(hkey, val_name, NULL, &type, (LPBYTE)wval, &sz) == ERROR_SUCCESS &&
+        type == REG_SZ && sz >= sizeof(WCHAR)) {
+        size_t wchars = (size_t)sz / sizeof(WCHAR);
+        if (wchars >= 1024u) wchars = 1023u;
+        wval[wchars] = L'\0';
+        RegCloseKey(hkey);
+        if (wval[0] != L'\0') {
+            size_t k, rlen;
+            wide_to_utf8(wval, out_utf8, cap);
+            for (k = 0; out_utf8[k] != '\0'; k++) {
+                if (out_utf8[k] == '/') out_utf8[k] = '\\';
+            }
+            rlen = strlen(out_utf8);
+            while (rlen > 3u && out_utf8[rlen - 1u] == '\\') out_utf8[--rlen] = '\0';
+            return out_utf8[0] != '\0';
+        }
+        return false;
+    }
+    RegCloseKey(hkey);
+    return false;
+}
+
+static bool query_steam_root_utf8(char *out_root, size_t cap) {
     if (!out_root || cap == 0) return false;
     out_root[0] = '\0';
 
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam", 0, KEY_QUERY_VALUE, &hkey) == ERROR_SUCCESS) {
-        sz = (DWORD)sizeof(wval);
-        if (RegQueryValueExW(hkey, L"SteamPath", NULL, &type, (LPBYTE)wval, &sz) == ERROR_SUCCESS &&
-            type == REG_SZ && wval[0] != L'\0') {
-            size_t k, rlen;
-            RegCloseKey(hkey);
-            wide_to_utf8(wval, out_root, cap);
-            for (k = 0; out_root[k] != '\0'; k++) {
-                if (out_root[k] == '/') out_root[k] = '\\';
-            }
-            rlen = strlen(out_root);
-            while (rlen > 3u && out_root[rlen - 1u] == '\\') out_root[--rlen] = '\0';
-            return true;
-        }
-        RegCloseKey(hkey);
+    if (query_steam_reg_str(HKEY_CURRENT_USER, L"Software\\Valve\\Steam", L"SteamPath", out_root, cap)) {
+        return true;
     }
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\WOW6432Node\\Valve\\Steam", 0, KEY_QUERY_VALUE, &hkey) == ERROR_SUCCESS) {
-        sz = (DWORD)sizeof(wval);
-        if (RegQueryValueExW(hkey, L"InstallPath", NULL, &type, (LPBYTE)wval, &sz) == ERROR_SUCCESS &&
-            type == REG_SZ && wval[0] != L'\0') {
-            size_t k, rlen;
-            RegCloseKey(hkey);
-            wide_to_utf8(wval, out_root, cap);
-            for (k = 0; out_root[k] != '\0'; k++) {
-                if (out_root[k] == '/') out_root[k] = '\\';
-            }
-            rlen = strlen(out_root);
-            while (rlen > 3u && out_root[rlen - 1u] == '\\') out_root[--rlen] = '\0';
-            return true;
-        }
-        RegCloseKey(hkey);
+    if (query_steam_reg_str(HKEY_LOCAL_MACHINE, L"SOFTWARE\\WOW6432Node\\Valve\\Steam", L"InstallPath", out_root, cap)) {
+        return true;
     }
     if (GetFileAttributesW(L"C:\\Program Files (x86)\\Steam\\steamapps") != INVALID_FILE_ATTRIBUTES) {
         snprintf(out_root, cap, "C:\\Program Files (x86)\\Steam");

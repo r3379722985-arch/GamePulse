@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define GP_VERSION          "1.1.6"
+#define GP_VERSION          "1.1.9"
 #define GP_MAX_NAME_LEN     64
 #define GP_MAX_PATH_UTF8    1024
 #define GP_MAX_LIST_ITEMS   128

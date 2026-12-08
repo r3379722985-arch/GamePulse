@@ -1,4 +1,6 @@
+#ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS
+#endif
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0A00
 #endif
@@ -30,6 +32,9 @@
 
 #ifndef EM_SETCUEBANNER
 #define EM_SETCUEBANNER 0x1501
+#endif
+#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800u
 #endif
 #ifndef ODS_NOFOCUSRECT
 #define ODS_NOFOCUSRECT 0x0200
@@ -346,7 +351,7 @@ static bool resolve_dark_mode(uint32_t ui_theme) {
 static void apply_dwm_and_uxtheme(HWND hwnd, const ui_palette_t *pal) {
     typedef HRESULT (WINAPI *pfn_DwmSetWindowAttribute)(HWND, DWORD, LPCVOID, DWORD);
     typedef HRESULT (WINAPI *pfn_SetWindowTheme)(HWND, LPCWSTR, LPCWSTR);
-    HMODULE h_dwm = LoadLibraryW(L"dwmapi.dll");
+    HMODULE h_dwm = LoadLibraryExW(L"dwmapi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (h_dwm) {
         FARPROC sym = GetProcAddress(h_dwm, "DwmSetWindowAttribute");
         if (sym) {
@@ -366,7 +371,7 @@ static void apply_dwm_and_uxtheme(HWND hwnd, const ui_palette_t *pal) {
     }
 
     {
-        HMODULE h_ux = LoadLibraryW(L"uxtheme.dll");
+        HMODULE h_ux = LoadLibraryExW(L"uxtheme.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (h_ux) {
             FARPROC sym = GetProcAddress(h_ux, "SetWindowTheme");
             if (sym) {
@@ -1612,7 +1617,7 @@ static void paint_reports_right_panel(HDC hdc, ui_state_t *st, int dpi) {
 
     if (st->report_count == 0u) {
         draw_text_rc(hdc, st->f_title, pal->text_secondary, L"暂无对局战报", 514, 210, 306, 28, DT_CENTER | DT_SINGLELINE, dpi);
-        draw_text_rc(hdc, st->f_small, pal->text_muted, L"以管理员身份运行并结束一局游戏后，战报将自动出现在此。",
+        draw_text_rc(hdc, st->f_small, pal->text_muted, L"结束一局受监控游戏后，战报将自动出现在此（管理员模式含 ETW 帧时间数据）。",
                      514, 246, 306, 40, DT_CENTER | DT_WORDBREAK, dpi);
         return;
     }
